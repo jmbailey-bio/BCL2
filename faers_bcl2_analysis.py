@@ -610,13 +610,14 @@ def extract_course_intervals(drugs_list: list[dict], target_tokens: tuple[str, .
     return intervals
 
 
-def classify_intervals_overlap(
+def classify_intervals_overlap_with_meta(
     iv1: list[tuple[datetime, datetime | None]],
     iv2: list[tuple[datetime, datetime | None]],
-) -> str:
-    """Strictly separate both-ends-documented overlap from start-only overlap (receipt date NEVER used).
+) -> tuple[str, bool]:
+    """Strictly separate both-ends-documented overlap from start-only overlap (receipt date NEVER used),
+    while also returning whether >=1 pair has both explicit end dates (for exact denominator accounting).
 
-    Returns one of:
+    Returns (overlap_class, has_both_ends_pair):
       - 'both_ends_overlap': >=1 pair with BOTH explicit end dates overlapping
       - 'start_only_overlap': no both-ends overlap, but overlapping when missing end defaults to start (same-day/in-interval)
       - 'disjoint_both_ends': no overlap, and >=1 pair has both explicit end dates (demonstrably disjoint across dated pairs)
@@ -628,21 +629,28 @@ def classify_intervals_overlap(
             if e1 is not None and e2 is not None:
                 has_both_ends_pair = True
                 if max(s1, s2) <= min(e1, e2):
-                    return "both_ends_overlap"
+                    return "both_ends_overlap", True
     for s1, e1 in iv1:
         end1 = e1 or s1
         for s2, e2 in iv2:
             end2 = e2 or s2
             if max(s1, s2) <= min(end1, end2):
-                return "start_only_overlap"
-    return "disjoint_both_ends" if has_both_ends_pair else "insufficient_ends"
+                return "start_only_overlap", has_both_ends_pair
+    return ("disjoint_both_ends" if has_both_ends_pair else "insufficient_ends"), has_both_ends_pair
+
+
+def classify_intervals_overlap(
+    iv1: list[tuple[datetime, datetime | None]],
+    iv2: list[tuple[datetime, datetime | None]],
+) -> str:
+    return classify_intervals_overlap_with_meta(iv1, iv2)[0]
 
 
 _MG_DOSE_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*mg\b", re.I)
 
 
 def extract_primary_daily_mg(drugs_list: list[dict], norm_tokens: tuple[str, ...]) -> list[float]:
-    """Extract numeric mg doses mentioned in drugdosagetext for the primary index drug (audit of dosing compliance)."""
+    """Extract numeric mg doses mentioned in drugdosagetext for the primary index drug (mention-level audit)."""
     doses = []
     for dr in drugs_list:
         if not _drug_entry_matches(dr, norm_tokens):
@@ -656,6 +664,37 @@ def extract_primary_daily_mg(drugs_list: list[dict], norm_tokens: tuple[str, ...
             except ValueError:
                 pass
     return doses
+
+
+def extract_high_dose_course_intervals(
+    drugs_list: list[dict],
+    norm_tokens: tuple[str, ...],
+    min_mg: float = 350.0,
+) -> list[tuple[datetime, datetime | None]]:
+    """Extract dated (start, end) intervals specifically for primary-drug entries mentioning >= min_mg."""
+    intervals: list[tuple[datetime, datetime | None]] = []
+    for dr in sorted(drugs_list, key=canonical_drug_sort_key):
+        if not _drug_entry_matches(dr, norm_tokens):
+            continue
+        txt = str(dr.get("drugdosagetext") or "")
+        vals = []
+        for m in _MG_DOSE_RE.findall(txt):
+            try:
+                v = float(m)
+                if 10.0 <= v <= 1200.0:
+                    vals.append(v)
+            except ValueError:
+                pass
+        if not vals or max(vals) < min_mg:
+            continue
+        st = parse_yyyymmdd(dr.get("drugstartdate"))
+        en = parse_yyyymmdd(dr.get("drugenddate"))
+        if st is not None:
+            if en is not None and en < st:
+                en = None
+            intervals.append((st, en))
+    intervals.sort(key=lambda iv: (iv[0], iv[1] or datetime.max))
+    return intervals
 
 
 def parse_raw_faers_record(
@@ -700,18 +739,26 @@ def parse_raw_faers_record(
 
     prim_ivs = extract_course_intervals(drugs_sorted, norm_prim)
     prim_starts = [s for s, _ in prim_ivs]
-    prim_ends = [e for s, e in prim_ivs if e is not None and 0 <= (e - s).days <= 1825]
     primary_start = min(prim_starts) if prim_starts else None
+    # Collect ALL full end dates on matching primary-drug entries (including entries lacking a full start date),
+    # retaining those within the same [0, 1825]-day bound from primary_start.
+    prim_all_ends = []
+    if primary_start is not None:
+        for dr in drugs_sorted:
+            if _drug_entry_matches(dr, norm_prim):
+                en = parse_yyyymmdd(dr.get("drugenddate"))
+                if en is not None and 0 <= (en - primary_start).days <= 1825:
+                    prim_all_ends.append(en)
     rec_dt_raw = str(rec.get("receiptdate") or "").strip()
     rec_dt = parse_yyyymmdd(rec_dt_raw)
 
-    # Total recorded treatment span (max_end - min_start across dated courses of primary drug) —
-    # fixes the min(explicit_durs) ramp-up bug; explicitly measures therapy span, NOT AE/TLS onset.
+    # Total recorded treatment span (max_end - min_start across all dated primary-drug endpoints within 5 yr) —
+    # explicitly measures therapy span, NOT AE/TLS onset.
     explicit_durs = [(e - s).days for s, e in prim_ivs if e is not None and 0 <= (e - s).days <= 1825]
     span_days = None
     max_course_days = max(explicit_durs) if explicit_durs else None
-    if prim_starts and prim_ends:
-        raw_span = (max(prim_ends) - min(prim_starts)).days
+    if primary_start is not None and prim_all_ends:
+        raw_span = (max(prim_all_ends) - primary_start).days
         if 0 <= raw_span <= 1825:
             span_days = raw_span
 
@@ -720,10 +767,15 @@ def parse_raw_faers_record(
         rec_days = (rec_dt - primary_start).days
 
     co_overlap_class = None
+    co_has_both_ends_pair = False
+    high_dose_overlap_class = None
     if co_drug_tokens:
         co_ivs = extract_course_intervals(drugs_sorted, co_drug_tokens)
         if prim_ivs and co_ivs:
-            co_overlap_class = classify_intervals_overlap(prim_ivs, co_ivs)
+            co_overlap_class, co_has_both_ends_pair = classify_intervals_overlap_with_meta(prim_ivs, co_ivs)
+        hd_ivs = extract_high_dose_course_intervals(drugs_sorted, norm_prim, min_mg=350.0)
+        if hd_ivs and co_ivs:
+            high_dose_overlap_class, _ = classify_intervals_overlap_with_meta(hd_ivs, co_ivs)
 
     dose_mgs = extract_primary_daily_mg(drugs_sorted, norm_prim)
     dup_keys = extract_dup_keys(rec)
@@ -774,6 +826,8 @@ def parse_raw_faers_record(
         "max_course_days": max_course_days,
         "rec_days": rec_days,
         "co_overlap_class": co_overlap_class,
+        "co_has_both_ends_pair": co_has_both_ends_pair,
+        "high_dose_overlap_class": high_dose_overlap_class,
         "dose_mgs": dose_mgs,
         "tie_key": tie_key,
     }
@@ -1050,7 +1104,7 @@ def audit_indication_exclusions() -> dict:
         "cll_aml_mutual_overlap": cross,
     }
     print(f"  [AUDIT] CLL report-level mentions: {cll_raw:,} -> restricted CLL_Only: {cll_res:,} (excluded {cll_raw - cll_res:,} competing hematologic/solid mentions)")
-    print(f"  [AUDIT] AML report-level mentions (excl. APL): {aml_raw:,} -> restricted AML_Only: {aml_res:,} (excluded {aml_raw - aml_res:,} competing hematologic/solid mentions)")
+    print(f"  [AUDIT] AML report-level mentions (before APL/competing exclusions): {aml_raw:,} -> restricted non-APL AML_Only: {aml_res:,} (excluded {aml_raw - aml_res:,} APL and competing hematologic/solid mentions)")
     print(f"  [AUDIT] Mutual CLL_Only AND AML_Only overlap: {cross}")
     return info
 
@@ -1120,6 +1174,7 @@ def audit_case_series(
         ov_start = sum(1 for x in ov_cls if x == "start_only_overlap")
         ov_disj = sum(1 for x in ov_cls if x == "disjoint_both_ends")
         ov_insuf = sum(1 for x in ov_cls if x == "insufficient_ends")
+        ov_both_ends_denom = sum(1 for g in grp if g.get("co_has_both_ends_pair"))
         pt_ctr = Counter(pt for g in grp for pt in g["pts_set"])
         ctry_ctr = Counter(g["country"] or "UNSPECIFIED" for g in grp)
         death_n = sum(g["death"] for g in grp)
@@ -1127,12 +1182,18 @@ def audit_case_series(
         hosp_n = sum(g["hosp"] for g in grp)
         lt_n = sum(g["lt"] for g in grp)
         ind_linked_n = sum(g["index_drug_has_ind"] for g in grp)
-        # Dose compliance audit on primary drug (<=100 mg vs >=350 mg mentions)
+        # Mention-level dose audit on primary drug (<=100 mg vs >=350 mg mentions) + entry-specific overlap check
         dose_le100 = sum(1 for g in grp if g["dose_mgs"] and max(g["dose_mgs"]) <= 100.0)
         dose_ge350 = sum(1 for g in grp if g["dose_mgs"] and max(g["dose_mgs"]) >= 350.0)
+        dose_ge350_both = sum(
+            1 for g in grp if g["dose_mgs"] and max(g["dose_mgs"]) >= 350.0 and g.get("high_dose_overlap_class") == "both_ends_overlap"
+        )
+        dose_ge350_start = sum(
+            1 for g in grp if g["dose_mgs"] and max(g["dose_mgs"]) >= 350.0 and g.get("high_dose_overlap_class") == "start_only_overlap"
+        )
         dose_parsed = sum(1 for g in grp if g["dose_mgs"])
-        # Audit residual non-qualifying malignancy indications present in downloaded records
-        mal_kw = ("CARCINOMA", "CANCER", "MELANOMA", "SARCOMA", "MYELOMA", "LYMPHOMA", "MYELODYSPLASTIC", "RICHTER", "MYELOMONOCYTIC", "MYELOFIBROSIS")
+        # Audit residual non-qualifying malignancy indications present in downloaded records (incl. rare leukemias)
+        mal_kw = ("CARCINOMA", "CANCER", "MELANOMA", "SARCOMA", "MYELOMA", "LYMPHOMA", "MYELODYSPLASTIC", "RICHTER", "MYELOMONOCYTIC", "MYELOFIBROSIS", "LEUKAEMIA", "LEUKEMIA")
         residual_mal = Counter()
         for g in grp:
             for ind in g["all_indications"]:
@@ -1159,12 +1220,15 @@ def audit_case_series(
             "median_receipt_days": round(statistics.median(rd), 1) if rd else None,
             "co_overlap_known_n": len(ov_cls),
             "co_overlap_both_ends_n": ov_both,
+            "co_overlap_both_ends_denom_n": ov_both_ends_denom,
             "co_overlap_start_only_n": ov_start,
             "co_overlap_disjoint_both_ends_n": ov_disj,
             "co_overlap_insufficient_ends_n": ov_insuf,
             "dose_parsed_n": dose_parsed,
             "dose_le100_n": dose_le100,
             "dose_ge350_n": dose_ge350,
+            "dose_ge350_both_ends_overlap_n": dose_ge350_both,
+            "dose_ge350_start_only_overlap_n": dose_ge350_start,
             "residual_other_malignancies": dict(residual_mal.most_common(6)),
             "top_countries": dict(ctry_ctr.most_common(5)),
             "top_pts": dict(pt_ctr.most_common(8)),
@@ -1181,9 +1245,11 @@ def audit_case_series(
     )
     if co_drug_tokens:
         print(
-            f"       -> Overlap (n={s_ded['co_overlap_known_n']}): both_ends={s_ded['co_overlap_both_ends_n']}, "
-            f"start_only={s_ded['co_overlap_start_only_n']}, disjoint={s_ded['co_overlap_disjoint_both_ends_n']}, "
-            f"insuff_ends={s_ded['co_overlap_insufficient_ends_n']} | Dose audit: parsed={s_ded['dose_parsed_n']}, <=100mg={s_ded['dose_le100_n']}, >=350mg={s_ded['dose_ge350_n']}"
+            f"       -> Overlap (n={s_ded['co_overlap_known_n']}, both_ends_denom={s_ded['co_overlap_both_ends_denom_n']}): "
+            f"both_ends={s_ded['co_overlap_both_ends_n']}, start_only={s_ded['co_overlap_start_only_n']}, "
+            f"disjoint={s_ded['co_overlap_disjoint_both_ends_n']}, insuff_ends={s_ded['co_overlap_insufficient_ends_n']} | "
+            f"Dose mentions: parsed={s_ded['dose_parsed_n']}, <=100mg={s_ded['dose_le100_n']}, >=350mg={s_ded['dose_ge350_n']} "
+            f"(>=350mg dated overlap: both={s_ded['dose_ge350_both_ends_overlap_n']}, start_only={s_ded['dose_ge350_start_only_overlap_n']})"
         )
     if expected_ind_keywords:
         print(f"       -> Index-drug ind-linked={s_ded['index_drug_ind_linked_n']}/{n_dedup} | residual_mal={s_ded['residual_other_malignancies']}")
@@ -1201,9 +1267,22 @@ def audit_case_series(
     }
 
 
+_SPL_VERSION_RE = re.compile(r'<versionNumber[^>]*\bvalue="([^"]+)"')
+
+
+def _extract_spl_xml_version(xml_path: Path) -> str | None:
+    """Read the SPL <versionNumber value="..."/> header from a cached DailyMed XML file."""
+    try:
+        head = xml_path.read_text(encoding="utf-8", errors="ignore")[:8192]
+    except OSError:
+        return None
+    m = _SPL_VERSION_RE.search(head)
+    return m.group(1).strip() if m else None
+
+
 def fetch_fda_labels() -> dict:
     """Pull full untruncated 2026 FDA SPL XMLs via NIH DailyMed v2 REST API (including BEQALZI / sonrotoclax).
-    Caches by (brand, set_id) and raises RuntimeError if any required brand fails lookup."""
+    Caches by (brand, set_id) AND verifies cached XML <versionNumber> matches SPL metadata spl_version."""
     brands = ["VENCLEXTA", "BEQALZI", "BRUKINSA", "CALQUENCE", "IMBRUVICA", "JAYPIRCA", "GAZYVA"]
     labels = {}
     for b in brands:
@@ -1225,21 +1304,34 @@ def fetch_fda_labels() -> dict:
             raise RuntimeError(f"No DailyMed SPL record returned for required brand {b}")
         best = data[0]
         sid = best["setid"]
+        expected_ver = str(best.get("spl_version")) if best.get("spl_version") is not None else None
         xml_p = CACHE_DIR / f"dailymed_{b.lower()}_{sid}.xml"
-        if not xml_p.exists():
+        cached_ver = _extract_spl_xml_version(xml_p) if xml_p.exists() else None
+        need_fetch = (not xml_p.exists()) or (expected_ver is not None and cached_ver != expected_ver)
+        if need_fetch:
             xreq = urllib.request.Request(
                 f"https://dailymed.nlm.nih.gov/dailymed/services/v2/spls/{sid}.xml",
                 headers={"User-Agent": "jmbailey-bio-bcl2/1.0"},
             )
             with urllib.request.urlopen(xreq, timeout=30, context=SSL_CTX) as xr:
                 xml_p.write_bytes(xr.read())
+            cached_ver = _extract_spl_xml_version(xml_p)
+            if expected_ver is not None and cached_ver != expected_ver:
+                raise RuntimeError(
+                    f"DailyMed SPL XML version mismatch for {b} ({sid}): metadata={expected_ver}, xml={cached_ver}"
+                )
         labels[b] = {
             "set_id": sid,
+            "spl_version": expected_ver,
+            "xml_version": cached_ver,
             "published_date": best.get("published_date"),
             "title": best.get("title"),
             "xml_bytes": xml_p.stat().st_size,
         }
-        print(f"  LABEL [{b:10s}] published={best.get('published_date')} set_id={sid} ({xml_p.stat().st_size:,} B)")
+        print(
+            f"  LABEL [{b:10s}] v{cached_ver} published={best.get('published_date')} "
+            f"set_id={sid} ({xml_p.stat().st_size:,} B)"
+        )
     return labels
 
 

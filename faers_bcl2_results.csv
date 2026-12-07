@@ -172,9 +172,9 @@ ddi_fisher,CLL_Only,Acalabrutinib_NoVen,Ven_NoBTKi,Atrial_Fibrillation,154,6212,
 ddi_fisher,CLL_Only,Zanubrutinib_NoVen,Ven_NoBTKi,Atrial_Fibrillation,39,1064,247,13316,3.665414,1.854911,2.013196,1.427708,2.838787,,,2.1264e-04,3.0714e-04,FDR_SIGNIFICANT
 ddi_fisher,Global,Navitoclax_NoVen,Venetoclax_NoNavi,Thrombocytopenia,25,114,5175,62668,21.929825,8.257803,3.120719,2.000704,4.867728,,,5.6965e-06,8.7122e-06,FDR_SIGNIFICANT
 ddi_fisher,Global,Sonrotoclax_NoVen,Venetoclax_NoSonro,Thrombocytopenia,5,140,5181,62760,3.571429,8.255258,0.411611,0.168511,1.005413,,,4.4122e-02,4.9877e-02,FDR_SIGNIFICANT
-case_audit_uf_dedup,Ven_CLL_TLS,ven,UF_dups_removed=14/300(4.7%),clusters=12;max=3;med_span=27d(n=135);ov_both=0;ov_start=0/0,73,286,172,454,25.5,60.1,26,9.1,300,283,73,,,UF_CLUSTER_OR_VERIFIED
-case_audit_uf_dedup,Ven_AML_TLS,ven,UF_dups_removed=40/300(13.3%),clusters=23;max=10;med_span=9d(n=113);ov_both=0;ov_start=0/0,93,260,99,414,35.8,38.1,22,8.5,300,251,93,,,UF_CLUSTER_OR_VERIFIED
-case_audit_uf_dedup,Ven_AML_FebNeutropenia,ven,UF_dups_removed=34/300(11.3%),clusters=31;max=3;med_span=41.5d(n=154);ov_both=0;ov_start=0/0,91,266,221,1613,34.2,83.1,40,15.0,300,229,91,,,UF_CLUSTER_OR_VERIFIED
-case_audit_uf_dedup,Ven_AML_StrongAzole_FN,ven,UF_dups_removed=46/300(15.3%),clusters=26;max=6;med_span=48d(n=137);ov_both=42;ov_start=33/124,100,254,185,342,39.4,72.8,20,7.9,300,237,99,,,UF_CLUSTER_OR_VERIFIED
+case_audit_uf_dedup,Ven_CLL_TLS,ven,UF_dups_removed=14/300(4.7%),clusters=12;max=3;med_span=27.0d(n=142);ov_both=0;ov_start=0/0,73,286,172,454,25.5,60.1,26,9.1,300,283,73,,,UF_CLUSTER_OR_VERIFIED
+case_audit_uf_dedup,Ven_AML_TLS,ven,UF_dups_removed=40/300(13.3%),clusters=23;max=10;med_span=9.5d(n=120);ov_both=0;ov_start=0/0,93,260,99,414,35.8,38.1,22,8.5,300,251,93,,,UF_CLUSTER_OR_VERIFIED
+case_audit_uf_dedup,Ven_AML_FebNeutropenia,ven,UF_dups_removed=34/300(11.3%),clusters=31;max=3;med_span=42d(n=155);ov_both=0;ov_start=0/0,91,266,221,1613,34.2,83.1,40,15.0,300,229,91,,,UF_CLUSTER_OR_VERIFIED
+case_audit_uf_dedup,Ven_AML_StrongAzole_FN,ven,UF_dups_removed=46/300(15.3%),clusters=26;max=6;med_span=56d(n=139);ov_both=42;ov_start=33/124,100,254,185,342,39.4,72.8,20,7.9,300,237,99,,,UF_CLUSTER_OR_VERIFIED
 case_audit_uf_dedup,Sonrotoclax_All_Census,sonrotoclax,UF_dups_removed=38/140(27.1%),clusters=23;max=5;med_span=35d(n=51);ov_both=0;ov_start=0/0,29,102,74,140,28.4,72.5,16,15.7,140,100,23,,,UF_CLUSTER_OR_VERIFIED
 case_audit_uf_dedup,Navitoclax_All_Census,navitoclax,UF_dups_removed=7/206(3.4%),clusters=5;max=4;med_span=35d(n=115);ov_both=0;ov_start=0/0,49,199,127,206,24.6,63.8,38,19.1,206,180,49,,,UF_CLUSTER_OR_VERIFIED
