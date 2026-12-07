@@ -3,6 +3,7 @@
 **Author:** Jacob M. Bailey (Independent Researcher)  
 **ORCID:** [0009-0000-6433-5772](https://orcid.org/0009-0000-6433-5772)  
 **Date:** December 7, 2026  
+**DOI:** [10.5281/zenodo.24918993](https://doi.org/10.5281/zenodo.24918993)  
 **Repository:** [https://github.com/jmbailey-bio/BCL2](https://github.com/jmbailey-bio/BCL2)  
 **License:** MIT (analysis scripts) / CC-BY-4.0 (manuscript and figures)
 

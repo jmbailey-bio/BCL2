@@ -1,9 +1,11 @@
 # BCL-2 Translational Pharmacology, Stratified Pharmacovigilance, and 3D Exit-Vector PROTAC Blueprint
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24918993.svg)](https://doi.org/10.5281/zenodo.24918993)
 [![Verified Reproducible](https://github.com/jmbailey-bio/BCL2/actions/workflows/verify.yml/badge.svg)](https://github.com/jmbailey-bio/BCL2/actions/workflows/verify.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/jmbailey-bio/BCL2/blob/main/LICENSE)
 
 **Author:** Jacob M. Bailey ([ORCID: 0009-0000-6433-5772](https://orcid.org/0009-0000-6433-5772))  
+**Preprint DOI:** [`10.5281/zenodo.24918993`](https://doi.org/10.5281/zenodo.24918993)  
 **Preprint Manuscript:** [`BCL2_Translational_Pharmacology_Preprint.pdf`](https://github.com/jmbailey-bio/BCL2/blob/main/BCL2_Translational_Pharmacology_Preprint.pdf) | [`BCL2_Translational_Pharmacology_Preprint.md`](https://github.com/jmbailey-bio/BCL2/blob/main/BCL2_Translational_Pharmacology_Preprint.md)
 
 ---
