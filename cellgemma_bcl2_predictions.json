@@ -1,0 +1,164 @@
+{
+  "target": "BCL2",
+  "ensembl_id": "ENSG00000171791",
+  "collected_date": "2026-12-06",
+  "cellgemma_source_genes": "BCL2,BCL2L1,MCL1,BCL2A1,BAX,BAK1,PMAIP1,BBC3,BID,BIM,TP53,MYC,CCND1,MKI67,TOP2A,CDKN1A,NPM1,FLT3,IDH1,IDH2,BTK,XPO1,DDIT4,ATF4",
+  "cellgemma_runs": {
+    "venetoclax": {
+      "perturbation": "venetoclax",
+      "key_down": [
+        "KMT2A",
+        "MT-CYB",
+        "SMAD2",
+        "TP53INP2",
+        "PDGFRA",
+        "MEN1",
+        "JAK3"
+      ],
+      "key_up": [
+        "HSPA8",
+        "CDC20",
+        "TACC3",
+        "KIFC1",
+        "CLSPN",
+        "FBXO5",
+        "BAK1",
+        "TP53AIP1",
+        "MDM4",
+        "VEGFA",
+        "RPL*",
+        "RPS*"
+      ],
+      "audit_hypothesis": "Predicts mitotic/G2-M surge (+CDC20, +TACC3, +KIFC1, +CLSPN, +FBXO5) and modest +BAK1/+TP53AIP1 while omitting canonical adaptive resistance induction (MCL1, BCL2A1, BCL2L1) and OXPHOS/MYC transcriptional remodeling."
+    },
+    "sonrotoclax": {
+      "perturbation": "sonrotoclax",
+      "key_down": [
+        "ANXA6",
+        "BHLHE40",
+        "MT-ND4",
+        "MT-CYB",
+        "MT-ND5",
+        "MT-CO2",
+        "BRD4",
+        "NSD2",
+        "MTOR",
+        "CD47",
+        "AVEN"
+      ],
+      "key_up": [],
+      "audit_hypothesis": "Complete unidirectional negative-only collapse (ZERO upregulated genes) for next-generation BCL2 inhibitor sonrotoclax — classic out-of-distribution/novel-entity collapse predicting mtDNA/MTOR/BRD4 repression."
+    },
+    "navitoclax": {
+      "perturbation": "navitoclax",
+      "key_down": [
+        "FUS",
+        "WRN",
+        "TAOK1",
+        "PGAM5",
+        "NDUFAF6",
+        "TNFRSF1B",
+        "CDKN2C",
+        "IRF8",
+        "FLT3LG",
+        "CD79A"
+      ],
+      "key_up": [
+        "RPL*",
+        "RPS*",
+        "FTH1",
+        "ALDOA",
+        "ANAPC11",
+        "AURKAIP1",
+        "BMF",
+        "TP53I3",
+        "CENPM",
+        "SOX2",
+        "ABCG2"
+      ],
+      "audit_hypothesis": "Predicts ribosomal biogenesis storm (+RPL*/+RPS*), +BMF/+TP53I3 apoptosis priming, and paradoxical +ANAPC11/+CENPM/+ABCG2."
+    },
+    "BCL2_CRISPR_KO": {
+      "perturbation": "BCL2 CRISPR KO",
+      "key_down": [
+        "BCL2L1",
+        "BCL2",
+        "FOS",
+        "BIRC6",
+        "USP7",
+        "KSR1",
+        "ACACA",
+        "BCL2L2-PABPN1",
+        "SPRY4"
+      ],
+      "key_up": [
+        "COX4I1",
+        "COX7C",
+        "COX7A2",
+        "COX6C",
+        "COX8A",
+        "COX5A",
+        "COX6A1",
+        "COX6B1",
+        "COX7B",
+        "UQCRB",
+        "UQCRH",
+        "UQCR10",
+        "NDUFA1",
+        "NDUFA4",
+        "NDUFB11",
+        "NDUFB8",
+        "NDUFB10",
+        "NDUFC1",
+        "NDUFB7",
+        "NDUFC2",
+        "NDUFS5",
+        "NDUFAB1",
+        "NDUFA2",
+        "NDUFB9",
+        "ATP5F1E",
+        "ATP5MC3",
+        "ATP5MC2",
+        "ATP5MG",
+        "GPX4",
+        "GDF15",
+        "RPL*",
+        "RPS*"
+      ],
+      "audit_hypothesis": "Conflates BCL2 KO with top downregulated BCL2L1 (-BCL2L1) and predicts sweeping nuclear-encoded OXPHOS respiratory chain upregulation (+COX*/+UQCR*/+NDUF*/+ATP5*) alongside +GPX4/+GDF15 — directly testable against venetoclax-sensitive vs venetoclax-resistant AML/CLL RNA-seq OXPHOS signatures."
+    },
+    "BCL2_PROTAC_degrader": {
+      "perturbation": "BCL2 PROTAC degrader",
+      "key_down": [
+        "MT-ND4",
+        "MT-CO1",
+        "MT-CYB",
+        "VIM",
+        "PRKN",
+        "PLK1",
+        "CDH1",
+        "ERBB3",
+        "H2AX",
+        "FOS",
+        "BAG3"
+      ],
+      "key_up": [
+        "TIAL1",
+        "SF3B1",
+        "XPO1",
+        "HSPA9",
+        "ENO1",
+        "CDK7",
+        "RRM1",
+        "MCM7",
+        "CENPW",
+        "RELA",
+        "CDKN2A",
+        "BNIP3",
+        "IDH1",
+        "MFN2"
+      ],
+      "audit_hypothesis": "Predicts mtDNA collapse (-MT-ND4/-MT-CO1/-MT-CYB) alongside S-phase/stress/mitophagy markers (+RRM1, +MCM7, +CENPW, +XPO1, +BNIP3, +MFN2, +RELA, +CDKN2A) while suppressing PLK1."
+    }
+  }
+}
