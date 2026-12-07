@@ -1,12 +1,18 @@
-"""Direct 3D mmCIF coordinate, P2/P4 resistance-pocket contact, 160-point Fibonacci Shrake-Rupley SASA,
-and BCL2 vs BCL-xL surface-lysine accessibility audit across 13 experimental human X-ray crystal structures (1.25-2.94 A).
+"""Direct 3D mmCIF coordinate, P2/P4 resistance-pocket contact (with exact closest atom pairs),
+160-point Fibonacci Shrake-Rupley SASA, and BCL-2 vs. BCL-xL surface-lysine accessibility audit
+across 13 experimental human X-ray crystal structures (1.25-2.94 A).
 
 Covers:
   - Venetoclax (LBM): 6O0K (WT, 1.62 A), 6O0L (G101V, 2.20 A), 6O0M (F104L, 1.75 A), 6O0P (G101A, 1.80 A)
-  - Sonrotoclax (BGB-11417, 98I): 8HOG (WT, 1.80 A), 8HOH (G101V, 1.90 A), 8HOI (D103Y, 2.25 A)
-  - Next-Gen 2024 BCL-2 Inhibitors: 8HTS (S-10r/N2L, 1.25 A), 8HTR (S-9c/MWH, 1.60 A)
+  - Sonrotoclax (BGB-11417 / BEQALZI, 98I): 8HOG (WT, 1.80 A), 8HOH (G101V, 1.90 A), 8HOI (D103Y, 2.25 A)
+  - Preclinical 2024 BCL-2 Inhibitors: 8HTS (S-10r/N2L, 1.25 A), 8HTR (S-9c/MWH, 1.60 A)
   - Dual BCL-2/BCL-xL Benchmark (Navitoclax 1XJ): 4LVT (BCL-2 WT, 2.05 A) vs 4QNQ (BCL-xL WT, 2.30 A)
   - Experimental VHL Ternary PROTAC Complexes (753b, YF8): 8FY1 (VCB/753b/BCL-2, 2.56 A) vs 8FY0 (VCB/753b/BCL-xL, 2.94 A)
+
+Structural construct notes:
+  - All 11 BCL-2 crystals are Delta-loop(35-91) BCL-2/BCL-xL flexible-loop chimeras lacking the C-terminal
+    transmembrane anchor (aa 208-239, containing K218 and K239); K17 and K22 reside on the BH4 alpha-1 helix.
+  - 4LVT auth_seq_id carries a +2 offset on aa 1-34 (K17/K22) and a +3 offset on aa 92-207 (pos101-152) to UniProt P10415.
 """
 
 from __future__ import annotations
@@ -35,6 +41,7 @@ VDW_RADII = {
 # Crystal definitions:
 # (pdb_id, year, res_A, target_protein, variant, lig_ccd, lig_name, target_chain, pocket_map, lys_offset)
 # pocket_map maps canonical label -> auth_seq_id on target_chain
+# Note: 4LVT carries +2 offset on aa 1-34 (lys_offset=2) and +3 offset on aa 92-207 (pos101=98..pos152=149)
 BCL2_CANON_MAP = {"pos101": 101, "pos103": 103, "pos104": 104, "pos107": 107, "pos113": 113, "pos152": 152}
 BCL2_4LVT_MAP  = {"pos101": 98,  "pos103": 100, "pos104": 101, "pos107": 104, "pos113": 110, "pos152": 149}
 BCLXL_MAP      = {"pos101": 94,  "pos103": 96,  "pos104": 97,  "pos107": 100, "pos113": 104, "pos152": 145}
@@ -47,8 +54,8 @@ CRYSTALS = [
     ("8HOG", 2024, 1.80, "BCL-2",  "WT",    "98I", "Sonrotoclax",        "A", BCL2_CANON_MAP, 0),
     ("8HOH", 2024, 1.90, "BCL-2",  "G101V", "98I", "Sonrotoclax",        "A", BCL2_CANON_MAP, 0),
     ("8HOI", 2024, 2.25, "BCL-2",  "D103Y", "98I", "Sonrotoclax",        "A", BCL2_CANON_MAP, 0),
-    ("8HTS", 2024, 1.25, "BCL-2",  "WT",    "N2L", "S-10r (Next-Gen)",   "A", BCL2_CANON_MAP, 0),
-    ("8HTR", 2024, 1.60, "BCL-2",  "WT",    "MWH", "S-9c (Next-Gen)",    "A", BCL2_CANON_MAP, 0),
+    ("8HTS", 2024, 1.25, "BCL-2",  "WT",    "N2L", "S-10r (Preclinical)", "A", BCL2_CANON_MAP, 0),
+    ("8HTR", 2024, 1.60, "BCL-2",  "WT",    "MWH", "S-9c (Preclinical)",  "A", BCL2_CANON_MAP, 0),
     ("4LVT", 2013, 2.05, "BCL-2",  "WT",    "1XJ", "Navitoclax",         "A", BCL2_4LVT_MAP,  2),
     ("4QNQ", 2015, 2.30, "BCL-xL", "WT",    "1XJ", "Navitoclax",         "A", BCLXL_MAP,      0),
     ("8FY1", 2024, 2.56, "BCL-2",  "WT_Ternary_VCB",  "YF8", "753b PROTAC (VHL)", "D", BCL2_CANON_MAP, 0),
@@ -167,18 +174,20 @@ def dist(a: dict, b: dict) -> float:
     return math.sqrt((a["x"] - b["x"]) ** 2 + (a["y"] - b["y"]) ** 2 + (a["z"] - b["z"]) ** 2)
 
 
-def min_dist_res(lig_atoms: list[dict], prot_atoms: list[dict], resi: int) -> tuple[float | None, str]:
+def min_dist_res(lig_atoms: list[dict], prot_atoms: list[dict], resi: int) -> tuple[float | None, str, str]:
     ratoms = [a for a in prot_atoms if a["resi"] == resi]
     if not ratoms:
-        return None, "-"
+        return None, "-", ""
     best = 999.0
     resn = ratoms[0]["resn"]
+    best_pair = ""
     for la in lig_atoms:
         for pa in ratoms:
             d = dist(la, pa)
             if d < best:
                 best = d
-    return round(best, 2), resn
+                best_pair = f"{pa['resn']}{resi}:{pa['name']}-{la['name']}"
+    return round(best, 2), resn, best_pair
 
 
 def main():
@@ -196,27 +205,23 @@ def main():
         fp = fetch_cif(pdb_id)
         all_atoms = parse_cif_atoms(fp)
 
-        # Target chain protein heavy atoms (plus VHL/EloB/EloC chains for ternary complexes 8FY1/8FY0!)
         prot_target = [a for a in all_atoms if a["group"] == "ATOM" and a["chain"] == t_chain]
         if "Ternary" in variant:
-            # Include entire VCB:target assembly for realistic ternary steric occlusion
             prot_context = [a for a in all_atoms if a["group"] == "ATOM" and a["chain"] in ("A", "B", "C", t_chain)]
         else:
             prot_context = prot_target
 
-        # Ligand atoms bound to target_chain
         lig_atoms = [a for a in all_atoms if a["group"] == "HETATM" and a["resn"] == lig_ccd and a["chain"] == t_chain]
         if not lig_atoms:
-            # Fallback: closest ligand copy to target_chain centroid
             cand_ligs = [a for a in all_atoms if a["group"] == "HETATM" and a["resn"] == lig_ccd]
             assert cand_ligs, f"No ligand {lig_ccd} found in {pdb_id}"
             lig_atoms = cand_ligs
 
-        # 1. Exact P2/P4 pocket resistance/selectivity contacts
+        # 1. Exact P2/P4 pocket resistance/selectivity contacts + closest atom pairs
         contacts = {}
         for k, resi in pmap.items():
-            dmin, resn = min_dist_res(lig_atoms, prot_target, resi)
-            contacts[k] = (dmin, resn)
+            dmin, resn, pair = min_dist_res(lig_atoms, prot_target, resi)
+            contacts[k] = (dmin, resn, pair)
 
         # 2. 160-point Fibonacci SASA for ligand (isolated vs complex)
         iso_sasa = compute_sasa_subset(list(range(len(lig_atoms))), lig_atoms)
@@ -229,67 +234,67 @@ def main():
         tot_cplx = sum(cplx_sasa.values())
         lig_pct_exp = round(100.0 * tot_cplx / tot_iso, 1) if tot_iso else 0.0
 
-        # Rank solvent-exposed ligand atoms, excluding non-modifiable terminal oxo/nitro oxygens (O=S, O=C, O=N)
         atom_stats = []
+        atom_stat_by_name = {}
         for i, la in enumerate(lig_atoms):
             s_iso = iso_sasa[i]
             s_cplx = cplx_sasa[lig_offset + i]
             pct = 100.0 * s_cplx / s_iso if s_iso > 1.0 else 0.0
             clr = min((dist(la, pa) for pa in prot_context), default=99.0)
-            # Determine bonded ligand heavy-atom neighbors by covalent distance (< 1.90 A)
             lig_nbrs = [lb for j, lb in enumerate(lig_atoms) if j != i and dist(la, lb) < 1.90]
-            # Exclude terminal oxo oxygens bonded to S, N, or double-bonded to C (< 1.30 A)
             is_terminal_oxo = (
                 la["elem"] == "O"
                 and len(lig_nbrs) == 1
                 and (lig_nbrs[0]["elem"] in ("S", "N", "P") or dist(la, lig_nbrs[0]) < 1.32)
             )
-            atom_stats.append((la["name"], la["elem"], s_iso, s_cplx, pct, clr, i, is_terminal_oxo))
+            entry = (la["name"], la["elem"], s_iso, s_cplx, pct, clr, i, is_terminal_oxo)
+            atom_stats.append(entry)
+            atom_stat_by_name[la["name"]] = entry
 
-        # Top chemically modifiable exit atom (C, N, or alcohol/ether O with iso_sasa >= 12 A^2, non-oxo)
         viable = [x for x in atom_stats if x[1] in ("C", "N", "O") and x[2] >= 12.0 and not x[7]]
         viable.sort(key=lambda x: (x[3], x[4]), reverse=True)
         top_exit = viable[0]
         top3_str = "; ".join(f"{x[0]}({x[3]:.1f}A2/{x[4]:.0f}%/{x[5]:.1f}A)" for x in viable[:4])
         exit_atom_dict = lig_atoms[top_exit[6]]
 
-        # 3. Surface Lysine SASA & distance audit on target chain (prot_context includes E3 in ternary complexes)
+        # 3. Surface Lysine SASA & distance audit on target chain
         lys_resis = sorted({a["resi"] for a in prot_target if a["resn"] == "LYS"})
-        # Compute SASA of all target-chain lysine side-chain atoms in complex (prot_context + lig_atoms)
         bb_names = {"N", "CA", "C", "O", "OXT"}
         lys_sc_indices = [
             idx for idx, a in enumerate(cplx_atoms)
             if a["group"] == "ATOM" and a["chain"] == t_chain and a["resn"] == "LYS" and a["name"] not in bb_names
         ]
         lys_sasa_map = compute_sasa_subset(lys_sc_indices, cplx_atoms)
-
-        # If ternary complex, also find nearest VHL atom distance to each target lysine
         vhl_atoms = [a for a in all_atoms if a["group"] == "ATOM" and a["chain"] == "A"] if "Ternary" in variant else []
 
         lys_summ_parts = []
         n_lys_exposed_30a = 0
+        k17_nz_atom = None
         for l_resi in lys_resis:
             canon_resi = l_resi + lys_off
-            sc_idx = [
-                idx for idx in lys_sc_indices
-                if cplx_atoms[idx]["resi"] == l_resi
-            ]
+            sc_idx = [idx for idx in lys_sc_indices if cplx_atoms[idx]["resi"] == l_resi]
             sc_sasa = round(sum(lys_sasa_map[idx] for idx in sc_idx), 1)
             nz_atoms = [cplx_atoms[idx] for idx in sc_idx if cplx_atoms[idx]["name"] == "NZ"]
             if nz_atoms:
                 nz = nz_atoms[0]
                 nz_resolved = True
+                if prot_name == "BCL-2" and canon_resi == 17:
+                    k17_nz_atom = nz
+                d_exit = round(dist(exit_atom_dict, nz), 2)
+                d_lig_min = round(min(dist(la, nz) for la in lig_atoms), 2)
+                d_vhl = round(min(dist(va, nz) for va in vhl_atoms), 2) if vhl_atoms else ""
+                accessible = (sc_sasa >= 40.0 and d_exit <= 30.0)
             else:
-                # Fallback to CA if NZ disordered in crystal
-                nz = next(a for a in prot_target if a["resi"] == l_resi and a["name"] == "CA")
+                # Never populate NZ-labeled columns with CA coordinates when NZ is disordered
                 nz_resolved = False
-            d_exit = round(dist(exit_atom_dict, nz), 2)
-            d_lig_min = round(min(dist(la, nz) for la in lig_atoms), 2)
-            d_vhl = round(min(dist(va, nz) for va in vhl_atoms), 2) if vhl_atoms else ""
-            accessible = (sc_sasa >= 40.0 and d_exit <= 30.0)
+                d_exit = ""
+                d_lig_min = ""
+                d_vhl = ""
+                accessible = False
             if accessible:
                 n_lys_exposed_30a += 1
-            lys_summ_parts.append(f"K{canon_resi}({d_exit:.1f}A,{sc_sasa:.0f}A2{'' if nz_resolved else '*'})")
+            d_txt = f"{d_exit:.1f}A" if isinstance(d_exit, float) else "n/a"
+            lys_summ_parts.append(f"K{canon_resi}({d_txt},{sc_sasa:.0f}A2{'' if nz_resolved else '*'})")
             lysine_rows.append({
                 "pdb_id": pdb_id,
                 "target_protein": prot_name,
@@ -317,6 +322,14 @@ def main():
             f"{lig_pct_exp:6.1f}% | {top_exit[0]:4s} ({top_exit[3]:5.1f}A2/{top_exit[4]:4.0f}%) | {top_exit[5]:5.2f} | {', '.join(lys_summ_parts)}"
         )
 
+        # Log explicit atom-pair diagnostics for 8HOI D103Y, 6O0L G101V, and sonrotoclax OBP exposure
+        if lig_ccd == "98I" and "OBP" in atom_stat_by_name:
+            obp = atom_stat_by_name["OBP"]
+            obp_k17 = round(dist(lig_atoms[obp[6]], k17_nz_atom), 2) if k17_nz_atom else None
+            print(f"       -> [98I detail {pdb_id}] pos103_pair={contacts['pos103'][2]} ({contacts['pos103'][0]} A) | pos152_pair={contacts['pos152'][2]} ({contacts['pos152'][0]} A) | OBP: {obp[3]:.1f} A2 ({obp[4]:.1f}%), clr={obp[5]:.2f} A, OBP->K17={obp_k17} A")
+        elif pdb_id in ("6O0K", "6O0L"):
+            print(f"       -> [LBM detail {pdb_id}] pos103_pair={contacts['pos103'][2]} ({contacts['pos103'][0]} A) | pos152_pair={contacts['pos152'][2]} ({contacts['pos152'][0]} A)")
+
         summary_rows.append({
             "pdb_id": pdb_id,
             "release_year": year,
@@ -330,12 +343,14 @@ def main():
             "dist_pos101_a": contacts["pos101"][0] if contacts["pos101"][0] is not None else "",
             "res103_label": f"{contacts['pos103'][1]}103" if prot_name == "BCL-2" else f"{contacts['pos103'][1]}96",
             "dist_pos103_a": contacts["pos103"][0] if contacts["pos103"][0] is not None else "",
+            "pos103_closest_pair": contacts["pos103"][2],
             "res104_label": f"{contacts['pos104'][1]}104" if prot_name == "BCL-2" else f"{contacts['pos104'][1]}97",
             "dist_pos104_a": contacts["pos104"][0] if contacts["pos104"][0] is not None else "",
             "dist_pos107_a": contacts["pos107"][0] if contacts["pos107"][0] is not None else "",
             "dist_pos113_a": contacts["pos113"][0] if contacts["pos113"][0] is not None else "",
             "res152_label": f"{contacts['pos152'][1]}152" if prot_name == "BCL-2" else f"{contacts['pos152'][1]}145",
             "dist_pos152_a": contacts["pos152"][0] if contacts["pos152"][0] is not None else "",
+            "pos152_closest_pair": contacts["pos152"][2],
             "lig_total_sasa_iso_a2": round(tot_iso, 1),
             "lig_total_sasa_cplx_a2": round(tot_cplx, 1),
             "lig_pct_exposed": lig_pct_exp,
@@ -349,6 +364,8 @@ def main():
             "accessible_lysines_ge40_le30a": n_lys_exposed_30a,
         })
 
+    assert all(r["nz_resolved"] for r in lysine_rows), "Unexpected unresolved NZ coordinate in 13-crystal lysine audit!"
+
     out_sum = BASE_DIR / "bcl2_pdb_sasa_summary.csv"
     with open(out_sum, "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=list(summary_rows[0].keys()))
@@ -361,7 +378,7 @@ def main():
         w.writeheader()
         w.writerows(lysine_rows)
 
-    print(f"\nWrote {len(summary_rows)} rows to {out_sum.name} and {len(lysine_rows)} rows to {out_lys.name}")
+    print(f"\nWrote {len(summary_rows)} rows to {out_sum.name} and {len(lysine_rows)} rows to {out_lys.name} (30/30 NZ resolved)")
 
 
 if __name__ == "__main__":

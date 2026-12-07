@@ -37,7 +37,7 @@ def replace_markdown_figures(html: str) -> str:
         "figures/Figure1_BCL2_DepMap_and_GEO_Audit.png": 3.55,
         "figures/Figure2_BCL2_Stratified_FAERS_Forest_Plot.png": 3.65,
         "figures/Figure3_BCL2_3D_Lysine_Desert_and_PROTAC_Space.png": 3.50,
-        "figures/Figure4_BCL2_PROTAC_2D_Structures.png": 5.25,
+        "figures/Figure4_BCL2_PROTAC_2D_Structures.png": 4.65,
     }
 
     pattern = re.compile(
@@ -92,9 +92,10 @@ def postprocess_html(html: str) -> str:
 
     html = re.sub(r'<table class="tbl tbl-\d+">.*?</table>', protect_table_tokens, html, flags=re.DOTALL)
 
-    # Non-breaking unit / metric spaces
+    # Non-breaking unit / metric spaces and protected compound identifiers (prevent BCL2-PROTAC- / 3 wrap)
     html = re.sub(r"(\d)\s+(\u00c5\u00b2|\u00c5|Da|nM|\u00b5M|mg)", r"\1&nbsp;\2", html)
     html = re.sub(r"\b(ROR|OR)\s+(<strong>)?(\d)", r"\1&nbsp;\2\3", html)
+    html = re.sub(r"\b(BCL2-PROTAC-\d+(?:[\u2013-]\d+)?)\b", r'<span class="ci-nowrap">\1</span>', html)
     html = html.replace("BasN = 1", "BasN&nbsp;=&nbsp;1").replace("BasN = 2", "BasN&nbsp;=&nbsp;2")
 
     # Prevent awkward mid-token wraps on short inline <code> pills
@@ -187,6 +188,7 @@ code.nowrap {
   white-space: nowrap;
   overflow-wrap: normal;
   hyphens: none;
+  word-spacing: normal;
 }
 span.ci-nowrap { white-space: nowrap; }
 a { color: #1d4ed8; text-decoration: none; hyphens: none; }
@@ -254,21 +256,22 @@ table.tbl-4 td:nth-child(n+3) { text-align: right; white-space: nowrap; }
 /* Table 5: 13-Crystal 3D Contact & SASA Summary (9 cols) */
 table.tbl-5 { font-size: 6.05pt; line-height: 1.20; }
 table.tbl-5 th, table.tbl-5 td { padding: 1.9pt 2.4pt; }
-table.tbl-5 th:nth-child(1) { width: 8.2%; }
+table.tbl-5 th:nth-child(1) { width: 9.6%; }
 table.tbl-5 th:nth-child(2) { width: 11.8%; }
 table.tbl-5 th:nth-child(3) { width: 13.5%; }
 table.tbl-5 th:nth-child(4) { width: 5.5%; text-align: right; }
 table.tbl-5 th:nth-child(5) { width: 9.0%; text-align: right; }
 table.tbl-5 th:nth-child(6) { width: 6.0%; text-align: right; }
 table.tbl-5 th:nth-child(7) { width: 6.8%; text-align: right; }
-table.tbl-5 th:nth-child(8) { width: 18.7%; }
-table.tbl-5 th:nth-child(9) { width: 20.5%; }
+table.tbl-5 th:nth-child(8) { width: 18.0%; }
+table.tbl-5 th:nth-child(9) { width: 19.8%; }
+table.tbl-5 td:nth-child(1) { white-space: nowrap; }
 table.tbl-5 td:nth-child(n+4):nth-child(-n+7) { text-align: right; white-space: nowrap; }
 table.tbl-5 td:nth-child(8), table.tbl-5 td:nth-child(9) { white-space: normal; overflow-wrap: break-word; }
 
 /* Table 6: RDKit PROTAC Table (10 cols, 100% CSV parity) */
-table.tbl-6 { font-size: 6.05pt; line-height: 1.22; }
-table.tbl-6 th, table.tbl-6 td { padding: 2.3pt 2.5pt; }
+table.tbl-6 { font-size: 6.05pt; line-height: 1.20; }
+table.tbl-6 th, table.tbl-6 td { padding: 1.85pt 2.4pt; }
 table.tbl-6 th:nth-child(1) { width: 16.5%; }
 table.tbl-6 th:nth-child(2) { width: 14.3%; }
 table.tbl-6 th:nth-child(3) { width: 8.4%; }
@@ -336,10 +339,10 @@ def main():
         import pymupdf
         doc = pymupdf.open(PDF_PATH)
         doc.set_metadata({
-            "title": "Indication-Stratified Real-World Pharmacovigilance, Multi-Cohort Transcriptomics, and 3D Exit-Vector PROTAC Design for BCL-2",
+            "title": "Indication-Stratified Real-World Pharmacovigilance, Multi-Cohort Transcriptomics, and 3D Exit-Vector PROTAC Design for BCL-2 (Venetoclax, Sonrotoclax, and Lisaftoclax)",
             "author": "Jacob M. Bailey",
             "subject": "BCL2 Multi-Cohort Transcriptomics, CLL/AML-Stratified OpenFDA FAERS, 3D Lysine Desert SASA & Platelet-Sparing PROTAC Blueprint",
-            "keywords": "BCL2, venetoclax, sonrotoclax, lisaftoclax, CLL, AML, G101V, OpenFDA FAERS, posaconazole, CYP3A4, VHL, PROTAC",
+            "keywords": "BCL2, venetoclax, sonrotoclax, BEQALZI, lisaftoclax, CLL, AML, G101V, OpenFDA FAERS, posaconazole, CYP3A4, VHL, PROTAC",
         })
         tmp_pdf = PDF_PATH.with_suffix(".meta.pdf")
         doc.save(tmp_pdf, deflate=True)

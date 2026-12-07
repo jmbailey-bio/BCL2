@@ -1,8 +1,9 @@
-"""Global, CLL-stratified, and AML-stratified OpenFDA FAERS pharmacovigilance, disjoint Fisher DDI
-(with exact log-space p-values, BH-FDR q-values, and Haldane 0.5-continuity CIs), strictly
-order-invariant pairwise Union-Find duplicate forensics (unifying duplicatenumb + companynumb,
-equal-version tie-breaking, sorted inner patient.drug[] courses), per-course interval timing,
-and 2026 NIH DailyMed FDA SPL label audit for BCL2 inhibitors."""
+"""Global and report-level indication-restricted CLL/AML OpenFDA FAERS pharmacovigilance, disjoint Fisher DDIs
+(exact log-space p-values, BH-FDR q-values, Haldane 0.5-continuity CIs), strictly order-invariant pairwise
+Union-Find duplicate forensics (unifying duplicatenumb + companynumb across equal-version ties, cluster-level
+logical-OR severity aggregation, punctuation-normalized drug alias matching, total treatment-span timing,
+separated both-ends vs. start-only co-administration overlap, venetoclax dose-text compliance audit),
+and fail-fast 2026 NIH DailyMed FDA SPL XML audit (including BEQALZI / sonrotoclax)."""
 
 from __future__ import annotations
 
@@ -11,6 +12,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import ssl
 import statistics
 import time
@@ -36,12 +38,11 @@ CACHE_DIR = BASE_DIR / ".cache" / "faers"
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
 API_EVENT = "https://api.fda.gov/drug/event.json"
-API_LABEL = "https://api.fda.gov/drug/label.json"
 
-# 10 clinical & investigational comparators
+# 10 clinical & investigational comparators (including BEQALZI brand & BGB-11417 / ABT-263 / APG-2575 aliases)
 DRUGS = [
     ("venetoclax",    'patient.drug.openfda.generic_name:"venetoclax"'),
-    ("sonrotoclax",   '(patient.drug.medicinalproduct:"sonrotoclax" OR patient.drug.medicinalproduct:"BGB-11417" OR patient.drug.openfda.generic_name:"sonrotoclax")'),
+    ("sonrotoclax",   '(patient.drug.medicinalproduct:"sonrotoclax" OR patient.drug.medicinalproduct:"BGB-11417" OR patient.drug.medicinalproduct:"BEQALZI" OR patient.drug.openfda.generic_name:"sonrotoclax" OR patient.drug.openfda.brand_name:"BEQALZI")'),
     ("lisaftoclax",   '(patient.drug.medicinalproduct:"lisaftoclax" OR patient.drug.medicinalproduct:"APG-2575" OR patient.drug.openfda.generic_name:"lisaftoclax")'),
     ("navitoclax",    '(patient.drug.medicinalproduct:"navitoclax" OR patient.drug.medicinalproduct:"ABT-263" OR patient.drug.openfda.generic_name:"navitoclax")'),
     ("azacitidine",   'patient.drug.openfda.generic_name:"azacitidine"'),
@@ -53,7 +54,17 @@ DRUGS = [
 ]
 DRUG_Q = dict(DRUGS)
 
+# Normalized alias tuples (alphanumeric lowercase; matches punctuation variants such as "BGB?11417.")
+DRUG_ALIASES: dict[str, tuple[str, ...]] = {
+    "venetoclax":  ("venetoclax", "venclexta", "abt199"),
+    "sonrotoclax": ("sonrotoclax", "bgb11417", "beqalzi"),
+    "navitoclax":  ("navitoclax", "abt263"),
+    "lisaftoclax": ("lisaftoclax", "apg2575"),
+}
+
 # Pure, clinically auditable MedDRA Preferred Term clusters
+# Note: FAERS provides spontaneous PT mentions without CTCAE severity grading; composite labels
+# reflect the exact MedDRA PTs listed below.
 AE_CLUSTERS = {
     "Tumor_Lysis_Syndrome": [
         "TUMOUR LYSIS SYNDROME",
@@ -123,75 +134,121 @@ AE_CLUSTERS = {
     ],
 }
 
-# Strict non-leaking indication stratification filters explicitly excluding CML, SCLC, MM, ALL, and cross-leaks
-CLL_ONLY_IND = (
+# Report-level indication-restricted strata explicitly removing competing hematologic & major solid co-malignancies.
+# Note: OpenFDA queries operate at the report level; per-drug indication linkage and residual co-malignancy
+# mentions are explicitly audited on every downloaded case series below.
+CLL_RAW_IND = (
     '('
     'patient.drug.drugindication:"chronic lymphocytic leukaemia" OR '
     'patient.drug.drugindication:"chronic lymphocytic leukemia" OR '
     'patient.drug.drugindication:"small lymphocytic lymphoma" OR '
     'patient.drug.drugindication:"b-cell chronic lymphocytic leukaemia" OR '
     'patient.drug.drugindication:"b-cell chronic lymphocytic leukemia"'
-    ') AND NOT ('
-    'patient.drug.drugindication:"acute myeloid" OR '
-    'patient.drug.drugindication:"acute myelogenous" OR '
-    'patient.drug.drugindication:"chronic myeloid leukaemia" OR '
-    'patient.drug.drugindication:"chronic myeloid leukemia" OR '
-    'patient.drug.drugindication:"chronic myelogenous leukaemia" OR '
-    'patient.drug.drugindication:"chronic myelogenous leukemia" OR '
-    'patient.drug.drugindication:"chronic myeloid" OR '
-    'patient.drug.drugindication:"chronic myelogenous" OR '
-    'patient.drug.drugindication:"small cell lung cancer" OR '
-    'patient.drug.drugindication:"small cell lung" OR '
-    'patient.drug.drugindication:"multiple myeloma" OR '
-    'patient.drug.drugindication:"plasma cell myeloma" OR '
-    'patient.drug.drugindication:"acute lymphocytic" OR '
-    'patient.drug.drugindication:"acute lymphoblastic" OR '
-    'patient.drug.drugindication:"diffuse large b-cell" OR '
-    'patient.drug.drugindication:"mantle cell"'
     ')'
 )
 
-AML_ONLY_IND = (
+AML_RAW_IND = (
     '('
     'patient.drug.drugindication:"acute myeloid leukaemia" OR '
     'patient.drug.drugindication:"acute myeloid leukemia" OR '
     'patient.drug.drugindication:"acute myelogenous leukaemia" OR '
     'patient.drug.drugindication:"acute myelogenous leukemia" OR '
-    'patient.drug.drugindication:"acute promyelocytic leukaemia" OR '
     'patient.drug.drugindication:"acute monocytic leukaemia" OR '
     'patient.drug.drugindication:"acute myelomonocytic leukaemia"'
-    ') AND NOT ('
-    'patient.drug.drugindication:"chronic myeloid leukaemia" OR '
-    'patient.drug.drugindication:"chronic myeloid leukemia" OR '
-    'patient.drug.drugindication:"chronic myelogenous leukaemia" OR '
-    'patient.drug.drugindication:"chronic myelogenous leukemia" OR '
-    'patient.drug.drugindication:"chronic myeloid" OR '
-    'patient.drug.drugindication:"chronic myelogenous" OR '
-    'patient.drug.drugindication:"chronic lymphocytic" OR '
-    'patient.drug.drugindication:"small lymphocytic" OR '
-    'patient.drug.drugindication:"small cell lung cancer" OR '
-    'patient.drug.drugindication:"small cell lung" OR '
-    'patient.drug.drugindication:"multiple myeloma" OR '
-    'patient.drug.drugindication:"plasma cell myeloma" OR '
-    'patient.drug.drugindication:"acute lymphocytic" OR '
-    'patient.drug.drugindication:"acute lymphoblastic"'
     ')'
 )
 
-STRONG_AZOLE_Q = (
-    'patient.drug.openfda.generic_name:"posaconazole" OR '
-    'patient.drug.openfda.generic_name:"voriconazole" OR '
-    'patient.drug.openfda.generic_name:"itraconazole"'
+SHARED_SOLID_COMALIG_EXCL = (
+    'patient.drug.drugindication:"small cell lung cancer" OR '
+    'patient.drug.drugindication:"small cell lung" OR '
+    'patient.drug.drugindication:"lung cancer" OR '
+    'patient.drug.drugindication:"lung neoplasm" OR '
+    'patient.drug.drugindication:"breast cancer" OR '
+    'patient.drug.drugindication:"breast carcinoma" OR '
+    'patient.drug.drugindication:"prostate cancer" OR '
+    'patient.drug.drugindication:"prostate carcinoma" OR '
+    'patient.drug.drugindication:"skin cancer" OR '
+    'patient.drug.drugindication:"melanoma" OR '
+    'patient.drug.drugindication:"kaposi"'
 )
+
+CLL_ONLY_IND = (
+    f'{CLL_RAW_IND} AND NOT ('
+    'patient.drug.drugindication:"acute myeloid" OR '
+    'patient.drug.drugindication:"acute myelogenous" OR '
+    'patient.drug.drugindication:"chronic myeloid" OR '
+    'patient.drug.drugindication:"chronic myelogenous" OR '
+    'patient.drug.drugindication:"chronic myelomonocytic" OR '
+    'patient.drug.drugindication:"myelodysplastic" OR '
+    'patient.drug.drugindication:"multiple myeloma" OR '
+    'patient.drug.drugindication:"plasma cell myeloma" OR '
+    'patient.drug.drugindication:"acute lymphocytic" OR '
+    'patient.drug.drugindication:"acute lymphoblastic" OR '
+    'patient.drug.drugindication:"diffuse large b-cell" OR '
+    'patient.drug.drugindication:"mantle cell" OR '
+    'patient.drug.drugindication:"richter" OR '
+    f'{SHARED_SOLID_COMALIG_EXCL}'
+    ')'
+)
+
+AML_ONLY_IND = (
+    f'{AML_RAW_IND} AND NOT ('
+    'patient.drug.drugindication:"acute promyelocytic" OR '
+    'patient.drug.drugindication:"chronic myeloid" OR '
+    'patient.drug.drugindication:"chronic myelogenous" OR '
+    'patient.drug.drugindication:"chronic myelomonocytic" OR '
+    'patient.drug.drugindication:"myelodysplastic" OR '
+    'patient.drug.drugindication:"chronic lymphocytic" OR '
+    'patient.drug.drugindication:"small lymphocytic" OR '
+    'patient.drug.drugindication:"multiple myeloma" OR '
+    'patient.drug.drugindication:"plasma cell myeloma" OR '
+    'patient.drug.drugindication:"acute lymphocytic" OR '
+    'patient.drug.drugindication:"acute lymphoblastic" OR '
+    'patient.drug.drugindication:"diffuse large b-cell" OR '
+    'patient.drug.drugindication:"mantle cell" OR '
+    'patient.drug.drugindication:"follicular lymphoma" OR '
+    'patient.drug.drugindication:"richter" OR '
+    f'{SHARED_SOLID_COMALIG_EXCL}'
+    ')'
+)
+
 POSA_Q = 'patient.drug.openfda.generic_name:"posaconazole"'
 VORI_Q = 'patient.drug.openfda.generic_name:"voriconazole"'
+ITRA_Q = 'patient.drug.openfda.generic_name:"itraconazole"'
 FLUCO_Q = 'patient.drug.openfda.generic_name:"fluconazole"'
-ANY_AZOLE_Q = f"({STRONG_AZOLE_Q} OR {FLUCO_Q} OR patient.drug.openfda.generic_name:\"isavuconazonium\")"
+ISAVU_Q = 'patient.drug.openfda.generic_name:"isavuconazonium"'
+STRONG_AZOLE_Q = f"({POSA_Q} OR {VORI_Q} OR {ITRA_Q})"
+ANY_AZOLE_Q = f"({POSA_Q} OR {VORI_Q} OR {ITRA_Q} OR {FLUCO_Q} OR {ISAVU_Q})"
 
 ANY_BTKI_Q = (
     f'({DRUG_Q["ibrutinib"]} OR {DRUG_Q["acalabrutinib"]} OR '
     f'{DRUG_Q["zanubrutinib"]} OR {DRUG_Q["pirtobrutinib"]})'
 )
+
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _norm_drug_str(s: str) -> str:
+    """Lowercase alphanumeric normalization catching punctuation variants like 'BGB?11417.' or 'ABT-263'."""
+    return _NON_ALNUM_RE.sub("", (s or "").lower())
+
+
+def _normalize_token_tuple(tokens: str | tuple[str, ...]) -> tuple[str, ...]:
+    if isinstance(tokens, str):
+        base = DRUG_ALIASES.get(tokens.lower(), (tokens,))
+        return tuple(_norm_drug_str(t) for t in base if _norm_drug_str(t))
+    return tuple(_norm_drug_str(t) for t in tokens if _norm_drug_str(t))
+
+
+def _drug_entry_matches(dr: dict, norm_tokens: tuple[str, ...]) -> bool:
+    gns = (dr.get("openfda") or {}).get("generic_name", []) or []
+    bns = (dr.get("openfda") or {}).get("brand_name", []) or []
+    mp = dr.get("medicinalproduct") or ""
+    candidates = [_norm_drug_str(str(x)) for x in [*gns, *bns, mp] if x]
+    for cand in candidates:
+        if any(tok in cand for tok in norm_tokens):
+            return True
+    return False
 
 
 def _with_api_key(url: str) -> str:
@@ -203,14 +260,21 @@ def _with_api_key(url: str) -> str:
     return f"{url}{sep}api_key={urllib.parse.quote(key)}"
 
 
+_LAST_UPDATED_DATES: set[str] = set()
+
+
 def fetch_json(url: str, retries: int = 8):
     """Fail-fast cached OpenFDA fetcher: ONLY explicit HTTP 404 code=='NOT_FOUND' with 'No matches found' returns 0."""
     cfile = CACHE_DIR / f"url_{hashlib.sha256(url.encode('utf-8')).hexdigest()[:24]}.json"
     if cfile.exists():
-        return json.loads(cfile.read_text(encoding="utf-8"))
+        payload = json.loads(cfile.read_text(encoding="utf-8"))
+        lu = (payload.get("meta") or {}).get("last_updated")
+        if lu:
+            _LAST_UPDATED_DATES.add(str(lu))
+        return payload
 
     req_url = _with_api_key(url)
-    spacing = 0.28 if (os.environ.get("OPENFDA_API_KEY") or "").strip() else 1.55
+    spacing = 0.28 if (os.environ.get("OPENFDA_API_KEY") or "").strip() else 0.55
     last_err = None
     for attempt in range(retries):
         try:
@@ -218,6 +282,9 @@ def fetch_json(url: str, retries: int = 8):
             req = urllib.request.Request(req_url, headers={"User-Agent": "jmbailey-bio-bcl2/1.0"})
             with urllib.request.urlopen(req, timeout=30, context=SSL_CTX) as r:
                 payload = json.loads(r.read().decode("utf-8"))
+                lu = (payload.get("meta") or {}).get("last_updated")
+                if lu:
+                    _LAST_UPDATED_DATES.add(str(lu))
                 cfile.write_text(json.dumps(payload), encoding="utf-8")
                 return payload
         except urllib.error.HTTPError as e:
@@ -280,7 +347,6 @@ def exact_fisher_two_sided_log10p(a1: int, b1: int, a2: int, b2: int) -> float:
     total = n1 + n2
     if n1 <= 0 or n2 <= 0 or m1 <= 0 or m1 >= total:
         return 0.0
-    # Use symmetry to minimize support vector size
     if n1 <= n2:
         k_obs, N_draw, K_succ = a1, n1, m1
     else:
@@ -290,7 +356,6 @@ def exact_fisher_two_sided_log10p(a1: int, b1: int, a2: int, b2: int) -> float:
     ks = np.arange(k_lo, k_hi + 1, dtype=np.int64)
     lpmfs = hypergeom.logpmf(ks, total, K_succ, N_draw)
     l_obs = float(hypergeom.logpmf(k_obs, total, K_succ, N_draw))
-    # Standard two-sided Fisher criterion matching scipy.stats.fisher_exact (tolerance 1e-7 relative -> ~1e-7 in log)
     mask = lpmfs <= (l_obs + 1e-11)
     if not np.any(mask):
         return 0.0
@@ -336,7 +401,6 @@ def stats_2x2(a: int, n_drug: int, n_ae: int, n_tot: int):
     if n_drug == 0 or n_tot == 0:
         return pct, None, None, None, None, None
     if a == 0:
-        # Haldane 0.5-continuity CI reported for zero-cell transparency; PRR=0, IC025 computed via standard +0.5 shrinkage
         aa, bb, cc, dd = a + 0.5, b + 0.5, c + 0.5, d + 0.5
         ror = (aa * dd) / (bb * cc)
         se = math.sqrt(1.0 / aa + 1.0 / bb + 1.0 / cc + 1.0 / dd)
@@ -374,6 +438,7 @@ def run_cohort(cohort_name: str, base_filter: str, drugs_subset=None) -> list[di
     rows = []
     use_drugs = drugs_subset if drugs_subset is not None else DRUGS
     for dname, dq in use_drugs:
+        # OpenFDA code 1 denotes suspect drug role (report-level join; per-entry role verified in audit_case_series)
         ps_q = f"({dq} AND patient.drug.drugcharacterization:1)"
         full_d = f"({base_filter}) AND {ps_q}" if base_filter else ps_q
         n_drug = faers_count(full_d)
@@ -431,7 +496,6 @@ def fisher_ddi(cohort_label: str, label: str, comp_label: str, ae_name: str, q_e
             lo = math.exp(math.log(orr) - 1.96 * se)
             hi = math.exp(math.log(orr) + 1.96 * se)
         else:
-            # Haldane-Anscombe 0.5-continuity CI for zero cells
             aa, bb, cc, dd = a1 + 0.5, b1 + 0.5, a2 + 0.5, b2 + 0.5
             r_adj = (aa * dd) / (bb * cc)
             se = math.sqrt(1.0 / aa + 1.0 / bb + 1.0 / cc + 1.0 / dd)
@@ -474,10 +538,10 @@ def parse_yyyymmdd(s) -> datetime | None:
 
 
 def normalize_age_years(patient: dict) -> float | None:
-    """Normalize ICH E2B patientonsetage using patientonsetageunit (800=decade..805=hour)."""
+    """Normalize ICH E2B patientonsetage requiring an explicit patientonsetageunit code (800=decade..805=hour)."""
     raw = patient.get("patientonsetage")
     unit = str(patient.get("patientonsetageunit") or "").strip()
-    if raw is None or str(raw).strip() == "":
+    if raw is None or str(raw).strip() == "" or not unit:
         return None
     try:
         val = float(raw)
@@ -485,7 +549,7 @@ def normalize_age_years(patient: dict) -> float | None:
         return None
     if unit == "800":  # Decade
         years = val * 10.0
-    elif unit == "801" or unit == "":  # Year
+    elif unit == "801":  # Year
         years = val
     elif unit == "802":  # Month
         years = val / 12.0
@@ -526,16 +590,16 @@ def canonical_drug_sort_key(dr: dict) -> tuple:
     st = str(dr.get("drugstartdate") or "").strip()
     en = str(dr.get("drugenddate") or "").strip()
     ind = str(dr.get("drugindication") or "").upper().strip()
-    return (gns, mp, dc, st, en, ind)
+    dose = str(dr.get("drugdosagetext") or "").upper().strip()
+    return (gns, mp, dc, st, en, ind, dose)
 
 
 def extract_course_intervals(drugs_list: list[dict], target_tokens: tuple[str, ...]) -> list[tuple[datetime, datetime | None]]:
-    """Extract strictly per-course sorted (start, end) intervals without pairing start from one course with end from another."""
+    """Extract per-course sorted (start, end) intervals matching punctuation-normalized drug aliases."""
+    norm_toks = _normalize_token_tuple(target_tokens)
     intervals: list[tuple[datetime, datetime | None]] = []
     for dr in sorted(drugs_list, key=canonical_drug_sort_key):
-        gn = " ".join((dr.get("openfda") or {}).get("generic_name", [])).lower()
-        mp = (dr.get("medicinalproduct") or "").lower()
-        if any(tok in gn or tok in mp for tok in target_tokens):
+        if _drug_entry_matches(dr, norm_toks):
             st = parse_yyyymmdd(dr.get("drugstartdate"))
             en = parse_yyyymmdd(dr.get("drugenddate"))
             if st is not None:
@@ -546,21 +610,59 @@ def extract_course_intervals(drugs_list: list[dict], target_tokens: tuple[str, .
     return intervals
 
 
-def intervals_overlap(iv1: list[tuple[datetime, datetime | None]], iv2: list[tuple[datetime, datetime | None]]) -> bool:
-    """Check true temporal overlap between any per-course interval of drug 1 and drug 2."""
+def classify_intervals_overlap(
+    iv1: list[tuple[datetime, datetime | None]],
+    iv2: list[tuple[datetime, datetime | None]],
+) -> str:
+    """Strictly separate both-ends-documented overlap from start-only overlap (receipt date NEVER used).
+
+    Returns one of:
+      - 'both_ends_overlap': >=1 pair with BOTH explicit end dates overlapping
+      - 'start_only_overlap': no both-ends overlap, but overlapping when missing end defaults to start (same-day/in-interval)
+      - 'disjoint_both_ends': no overlap, and >=1 pair has both explicit end dates (demonstrably disjoint across dated pairs)
+      - 'insufficient_ends': no overlap, and no pair has both explicit end dates
+    """
+    has_both_ends_pair = False
+    for s1, e1 in iv1:
+        for s2, e2 in iv2:
+            if e1 is not None and e2 is not None:
+                has_both_ends_pair = True
+                if max(s1, s2) <= min(e1, e2):
+                    return "both_ends_overlap"
     for s1, e1 in iv1:
         end1 = e1 or s1
         for s2, e2 in iv2:
             end2 = e2 or s2
             if max(s1, s2) <= min(end1, end2):
-                return True
-    return False
+                return "start_only_overlap"
+    return "disjoint_both_ends" if has_both_ends_pair else "insufficient_ends"
+
+
+_MG_DOSE_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*mg\b", re.I)
+
+
+def extract_primary_daily_mg(drugs_list: list[dict], norm_tokens: tuple[str, ...]) -> list[float]:
+    """Extract numeric mg doses mentioned in drugdosagetext for the primary index drug (audit of dosing compliance)."""
+    doses = []
+    for dr in drugs_list:
+        if not _drug_entry_matches(dr, norm_tokens):
+            continue
+        txt = str(dr.get("drugdosagetext") or "")
+        for m in _MG_DOSE_RE.findall(txt):
+            try:
+                v = float(m)
+                if 10.0 <= v <= 1200.0:
+                    doses.append(v)
+            except ValueError:
+                pass
+    return doses
 
 
 def parse_raw_faers_record(
     rec: dict,
-    primary_drug_token: str,
+    primary_drug_tokens: str | tuple[str, ...],
     co_drug_tokens: tuple[str, ...] | None = None,
+    expected_ind_keywords: tuple[str, ...] | None = None,
 ) -> dict | None:
     """Parse one raw OpenFDA FAERS JSON record into a strictly inner-order-invariant canonical summary."""
     rid = str(rec.get("safetyreportid") or "").strip()
@@ -571,40 +673,59 @@ def parse_raw_faers_record(
     except ValueError:
         ver = 0
 
+    norm_prim = _normalize_token_tuple(primary_drug_tokens)
     pat = rec.get("patient") or {}
     drugs_sorted = sorted(pat.get("drug") or [], key=canonical_drug_sort_key)
     pts_set = {(rx.get("reactionmeddrapt") or "").upper().strip() for rx in (pat.get("reaction") or []) if rx.get("reactionmeddrapt")}
     drug_set: set[str] = set()
+    all_indications: set[str] = set()
     exact_suspect = False
+    index_drug_has_ind = False
+
     for dr in drugs_sorted:
         mp = (dr.get("medicinalproduct") or "").upper().strip()
         gns = [str(g).upper().strip() for g in (dr.get("openfda") or {}).get("generic_name", []) if g]
+        ind = (dr.get("drugindication") or "").upper().strip()
+        if ind:
+            all_indications.add(ind)
         if gns:
             drug_set.update(gns)
         elif mp:
             drug_set.add(mp)
-        blob = " ".join(gns).lower() + " " + mp.lower()
-        if primary_drug_token in blob and str(dr.get("drugcharacterization") or "") == "1":
-            exact_suspect = True
+        if _drug_entry_matches(dr, norm_prim):
+            if str(dr.get("drugcharacterization") or "") == "1":
+                exact_suspect = True
+            if expected_ind_keywords and any(kw in ind.lower() for kw in expected_ind_keywords):
+                index_drug_has_ind = True
 
-    prim_ivs = extract_course_intervals(drugs_sorted, (primary_drug_token,))
+    prim_ivs = extract_course_intervals(drugs_sorted, norm_prim)
     prim_starts = [s for s, _ in prim_ivs]
+    prim_ends = [e for s, e in prim_ivs if e is not None and 0 <= (e - s).days <= 1825]
     primary_start = min(prim_starts) if prim_starts else None
     rec_dt_raw = str(rec.get("receiptdate") or "").strip()
     rec_dt = parse_yyyymmdd(rec_dt_raw)
 
+    # Total recorded treatment span (max_end - min_start across dated courses of primary drug) —
+    # fixes the min(explicit_durs) ramp-up bug; explicitly measures therapy span, NOT AE/TLS onset.
     explicit_durs = [(e - s).days for s, e in prim_ivs if e is not None and 0 <= (e - s).days <= 1825]
-    end_days = min(explicit_durs) if explicit_durs else None
+    span_days = None
+    max_course_days = max(explicit_durs) if explicit_durs else None
+    if prim_starts and prim_ends:
+        raw_span = (max(prim_ends) - min(prim_starts)).days
+        if 0 <= raw_span <= 1825:
+            span_days = raw_span
+
     rec_days = None
-    if end_days is None and primary_start and rec_dt and 0 <= (rec_dt - primary_start).days <= 1825:
+    if span_days is None and primary_start and rec_dt and 0 <= (rec_dt - primary_start).days <= 1825:
         rec_days = (rec_dt - primary_start).days
 
-    co_overlap = None
+    co_overlap_class = None
     if co_drug_tokens:
         co_ivs = extract_course_intervals(drugs_sorted, co_drug_tokens)
         if prim_ivs and co_ivs:
-            co_overlap = intervals_overlap(prim_ivs, co_ivs)
+            co_overlap_class = classify_intervals_overlap(prim_ivs, co_ivs)
 
+    dose_mgs = extract_primary_daily_mg(drugs_sorted, norm_prim)
     dup_keys = extract_dup_keys(rec)
     country = (rec.get("occurcountry") or "").upper().strip()
     sex = str(pat.get("patientsex") or "").strip()
@@ -613,14 +734,14 @@ def parse_raw_faers_record(
     hosp = str(rec.get("seriousnesshospitalization") or "0") == "1"
     lt = str(rec.get("seriousnesslifethreatening") or "0") == "1"
 
-    # Deterministic order-invariant canonical payload digest for equal-version tie-breaking
+    # Unrounded exact float representation of age_y avoids tie-break collisions (e.g., 70.00001 vs 70.00002)
     canon_blob = json.dumps(
         {
             "rid": rid,
             "ver": ver,
             "country": country,
             "sex": sex,
-            "age_y": round(age_y, 4) if age_y is not None else None,
+            "age_y": repr(age_y) if age_y is not None else None,
             "rec_dt": rec_dt_raw,
             "dup_keys": sorted(dup_keys),
             "pts": sorted(pts_set),
@@ -642,38 +763,56 @@ def parse_raw_faers_record(
         "receipt_dt": rec_dt,
         "pts_set": pts_set,
         "drug_set": drug_set,
+        "all_indications": all_indications,
+        "index_drug_has_ind": index_drug_has_ind,
         "dup_keys": dup_keys,
         "exact_suspect": exact_suspect,
         "death": death,
         "hosp": hosp,
         "lt": lt,
-        "end_days": end_days,
+        "span_days": span_days,
+        "max_course_days": max_course_days,
         "rec_days": rec_days,
-        "co_overlap": co_overlap,
+        "co_overlap_class": co_overlap_class,
+        "dose_mgs": dose_mgs,
         "tie_key": tie_key,
     }
 
 
 def collapse_by_safetyreportid(
     raw_records: list[dict],
-    primary_drug_token: str,
+    primary_drug_tokens: str | tuple[str, ...],
     co_drug_tokens: tuple[str, ...] | None = None,
+    expected_ind_keywords: tuple[str, ...] | None = None,
 ) -> list[dict]:
-    """Collapse multi-version or equal-version same-safetyreportid records deterministically and order-invariantly."""
-    seen_by_rid: dict[str, dict] = {}
+    """Collapse multi-version or equal-version same-safetyreportid records deterministically while preserving
+    the union of dup_keys and logical-OR severity/suspect flags across equal max-version records."""
+    by_rid: dict[str, list[dict]] = {}
     for raw_rec in raw_records:
-        parsed = parse_raw_faers_record(raw_rec, primary_drug_token, co_drug_tokens)
+        parsed = parse_raw_faers_record(raw_rec, primary_drug_tokens, co_drug_tokens, expected_ind_keywords)
         if parsed is None:
             continue
-        rid = parsed["rid"]
-        if rid not in seen_by_rid or parsed["tie_key"] > seen_by_rid[rid]["tie_key"]:
-            seen_by_rid[rid] = parsed
-    return [seen_by_rid[k] for k in sorted(seen_by_rid.keys())]
+        by_rid.setdefault(parsed["rid"], []).append(parsed)
+
+    collapsed: list[dict] = []
+    for rid in sorted(by_rid.keys()):
+        recs = by_rid[rid]
+        max_ver = max(r["ver"] for r in recs)
+        top_recs = [r for r in recs if r["ver"] == max_ver]
+        best = dict(max(top_recs, key=lambda r: r["tie_key"]))
+        # Union dup_keys and OR severity/suspect flags across all equal max-version rows so linkage & fatal flags are never dropped
+        best["dup_keys"] = set().union(*(r["dup_keys"] for r in top_recs))
+        best["death"] = any(r["death"] for r in top_recs)
+        best["hosp"] = any(r["hosp"] for r in top_recs)
+        best["lt"] = any(r["lt"] for r in top_recs)
+        best["exact_suspect"] = any(r["exact_suspect"] for r in top_recs)
+        best["index_drug_has_ind"] = any(r["index_drug_has_ind"] for r in top_recs)
+        collapsed.append(best)
+    return collapsed
 
 
 def are_probable_duplicates(r1: dict, r2: dict) -> bool:
     """Strictly symmetric, order-invariant probable-duplicate predicate unifying duplicatenumb/companynumb + demographics."""
-    # Criterion 0: Shared explicit FDA/manufacturer case linkage (companynumb or reportduplicate.duplicatenumb)
     if r1.get("dup_keys") and r2.get("dup_keys") and (r1["dup_keys"] & r2["dup_keys"]):
         return True
     if not r1["country"] or not r2["country"] or r1["country"] != r2["country"]:
@@ -688,10 +827,8 @@ def are_probable_duplicates(r1: dict, r2: dict) -> bool:
     if not pts1 or not pts2:
         return False
     pt_jacc = len(pts1 & pts2) / float(len(pts1 | pts2))
-    # Criterion A: identical primary-drug start date (earliest) AND high PT overlap (>=0.50)
     if r1["primary_start"] and r2["primary_start"] and r1["primary_start"] == r2["primary_start"] and pt_jacc >= 0.50:
         return True
-    # Criterion B: receipt dates within <=30 days AND very high PT overlap (>=0.70) AND drug-set Jaccard >= 0.60
     if r1["receipt_dt"] and r2["receipt_dt"] and abs((r1["receipt_dt"] - r2["receipt_dt"]).days) <= 30:
         d1, d2 = r1["drug_set"], r2["drug_set"]
         d_jacc = len(d1 & d2) / float(len(d1 | d2)) if (d1 and d2) else 0.0
@@ -701,7 +838,7 @@ def are_probable_duplicates(r1: dict, r2: dict) -> bool:
 
 
 def deduplicate_union_find(records: list[dict]) -> tuple[list[dict], list[list[str]]]:
-    """Order-invariant pairwise Union-Find deduplication returning canonical representatives and cluster ID lists."""
+    """Order-invariant pairwise Union-Find deduplication aggregating cluster-level severity & suspect flags via logical OR."""
     n = len(records)
     if n == 0:
         return [], []
@@ -730,11 +867,17 @@ def deduplicate_union_find(records: list[dict]) -> tuple[list[dict], list[list[s
     canonical_reps = []
     clusters_sorted = []
     for members in comp_map.values():
-        # Deterministic canonical representative selection independent of input order
-        rep = max(
+        rep = dict(max(
             members,
             key=lambda m: (len(m["pts_set"]), len(m["drug_set"]), m["ver"], m["tie_key"], m["rid"]),
-        )
+        ))
+        # Preserve BOTH representative-only flags and conservative cluster-level logical-OR flags across all members!
+        rep["rep_death"] = rep["death"]
+        rep["death"] = any(m["death"] for m in members)
+        rep["hosp"] = any(m["hosp"] for m in members)
+        rep["lt"] = any(m["lt"] for m in members)
+        rep["exact_suspect"] = any(m["exact_suspect"] for m in members)
+        rep["index_drug_has_ind"] = any(m["index_drug_has_ind"] for m in members)
         canonical_reps.append(rep)
         clusters_sorted.append(sorted(m["rid"] for m in members))
 
@@ -759,85 +902,97 @@ def _reverse_raw_and_inner(raw_records: list[dict]) -> list[dict]:
 
 
 def verify_order_invariance_and_guards():
-    """Automated unit tests covering top-level + inner patient.drug[] reversal, equal-version ties,
-    duplicatenumb/companynumb chaining, patientonsetageunit, log-space Fisher/BH-FDR, Haldane CIs,
-    and global/page-N OpenFDA silent-truncation guards."""
+    """Automated unit tests covering order-invariance, equal-version COMP101/COMP202 bridge preservation,
+    cluster-level death logical OR, unrounded age tie-breaking, punctuation-normalized BGB?11417. aliases,
+    total treatment span, separated both-ends vs start-only overlap, log-space Fisher/BH-FDR, and truncation guards."""
     synthetic_raw = [
+        # Equal-version 1001 copy A: fatal, 1 PT, company COMP101 (bridges to 1002!)
         {
             "safetyreportid": "1001", "safetyreportversion": "1", "occurcountry": "US",
-            "receiptdate": "20250201", "companynumb": "US-ABBVIE-2025-001", "seriousnessdeath": "0",
+            "receiptdate": "20250201", "companynumb": "COMP101", "seriousnessdeath": "1",
             "patient": {
-                "patientsex": "1", "patientonsetage": "7", "patientonsetageunit": "800",  # 7 decades = 70 yr
+                "patientsex": "1", "patientonsetage": "70.00001", "patientonsetageunit": "801",
+                "reaction": [{"reactionmeddrapt": "TUMOUR LYSIS SYNDROME"}],
+                "drug": [
+                    {"medicinalproduct": "VENCLEXTA", "drugcharacterization": "1", "drugstartdate": "20250110", "drugenddate": "20250110", "openfda": {"generic_name": ["VENETOCLAX"]}},
+                    {"medicinalproduct": "VENCLEXTA", "drugcharacterization": "1", "drugstartdate": "20250112", "drugenddate": "20250125", "openfda": {"generic_name": ["VENETOCLAX"]}},
+                    {"medicinalproduct": "GAZYVA", "drugcharacterization": "2", "drugstartdate": "20250112", "drugenddate": "20250114", "openfda": {"generic_name": ["OBINUTUZUMAB"]}},
+                ],
+            },
+        },
+        # Equal-version 1001 copy B: non-fatal, 2 PTs, company COMP202 -> must preserve COMP101 linkage AND fatal=True!
+        {
+            "safetyreportid": "1001", "safetyreportversion": "1", "occurcountry": "US",
+            "receiptdate": "20250201", "companynumb": "COMP202", "seriousnessdeath": "0",
+            "patient": {
+                "patientsex": "1", "patientonsetage": "70.00002", "patientonsetageunit": "801",
                 "reaction": [{"reactionmeddrapt": "TUMOUR LYSIS SYNDROME"}, {"reactionmeddrapt": "HYPERKALAEMIA"}],
                 "drug": [
-                    {"medicinalproduct": "VENCLEXTA", "drugcharacterization": "1", "drugstartdate": "20250110", "drugenddate": "20250115", "openfda": {"generic_name": ["VENETOCLAX"]}},
-                    {"medicinalproduct": "VENCLEXTA", "drugcharacterization": "1", "drugstartdate": "20250120", "drugenddate": "20250130", "openfda": {"generic_name": ["VENETOCLAX"]}},
                     {"medicinalproduct": "GAZYVA", "drugcharacterization": "2", "drugstartdate": "20250112", "drugenddate": "20250114", "openfda": {"generic_name": ["OBINUTUZUMAB"]}},
+                    {"medicinalproduct": "VENCLEXTA", "drugcharacterization": "1", "drugstartdate": "20250110", "drugenddate": "20250110", "openfda": {"generic_name": ["VENETOCLAX"]}},
+                    {"medicinalproduct": "VENCLEXTA", "drugcharacterization": "1", "drugstartdate": "20250112", "drugenddate": "20250125", "openfda": {"generic_name": ["VENETOCLAX"]}},
                 ],
             },
         },
-        # Equal-version duplicate of 1001 with richer reaction set -> deterministic tie-break must pick this regardless of order
-        {
-            "safetyreportid": "1001", "safetyreportversion": "1", "occurcountry": "US",
-            "receiptdate": "20250202", "companynumb": "US-ABBVIE-2025-001", "seriousnessdeath": "0",
-            "patient": {
-                "patientsex": "1", "patientonsetage": "840", "patientonsetageunit": "802",  # 840 months = 70 yr
-                "reaction": [{"reactionmeddrapt": "TUMOUR LYSIS SYNDROME"}, {"reactionmeddrapt": "HYPERKALAEMIA"}, {"reactionmeddrapt": "ACUTE KIDNEY INJURY"}],
-                "drug": [
-                    {"medicinalproduct": "GAZYVA", "drugcharacterization": "2", "drugstartdate": "20250112", "drugenddate": "20250114", "openfda": {"generic_name": ["OBINUTUZUMAB"]}},
-                    {"medicinalproduct": "VENCLEXTA", "drugcharacterization": "1", "drugstartdate": "20250110", "drugenddate": "20250115", "openfda": {"generic_name": ["VENETOCLAX"]}},
-                ],
-            },
-        },
-        # Linked solely via reportduplicate.duplicatenumb == 1001's companynumb (missing demographics!)
+        # 1002 linked solely via duplicatenumb == COMP101
         {
             "safetyreportid": "1002", "safetyreportversion": "2", "occurcountry": "",
             "receiptdate": "20250205", "companynumb": "US-GENENTECH-2025-999",
-            "reportduplicate": {"duplicatenumb": "US-ABBVIE-2025-001", "duplicatesource": "ABBVIE"},
+            "reportduplicate": {"duplicatenumb": "COMP101", "duplicatesource": "ABBVIE"},
             "patient": {
                 "patientsex": "", "reaction": [{"reactionmeddrapt": "TUMOUR LYSIS SYNDROME"}],
                 "drug": [{"medicinalproduct": "VENCLEXTA", "drugcharacterization": "1", "openfda": {"generic_name": ["VENETOCLAX"]}}],
             },
         },
-        # Transitive demographic+date duplicate of 1001
+        # Cluster 2: 2001 (non-fatal, 3 PTs) + 2002 (fatal, 1 PT, same companynumb) -> cluster death MUST be True!
         {
-            "safetyreportid": "1003", "safetyreportversion": "1", "occurcountry": "US",
-            "receiptdate": "20250209", "companynumb": "US-OTHER-2025-777",
+            "safetyreportid": "2001", "safetyreportversion": "1", "occurcountry": "DE",
+            "receiptdate": "20250320", "companynumb": "DE-HOSP-2025-002", "seriousnessdeath": "0",
             "patient": {
-                "patientsex": "1", "patientonsetage": "71", "patientonsetageunit": "801",
-                "reaction": [{"reactionmeddrapt": "TUMOUR LYSIS SYNDROME"}, {"reactionmeddrapt": "ACUTE KIDNEY INJURY"}],
+                "patientsex": "2", "patientonsetage": "64", "patientonsetageunit": "801",
+                "reaction": [{"reactionmeddrapt": "FEBRILE NEUTROPENIA"}, {"reactionmeddrapt": "SEPSIS"}, {"reactionmeddrapt": "NEUTROPENIA"}],
                 "drug": [
-                    {"medicinalproduct": "VENCLEXTA", "drugcharacterization": "1", "drugstartdate": "20250110", "openfda": {"generic_name": ["VENETOCLAX"]}},
-                    {"medicinalproduct": "GAZYVA", "drugcharacterization": "2", "openfda": {"generic_name": ["OBINUTUZUMAB"]}},
+                    {"medicinalproduct": "VENCLEXTA", "drugcharacterization": "1", "drugstartdate": "20250301", "openfda": {"generic_name": ["VENETOCLAX"]}},
+                    {"medicinalproduct": "GAZYVA", "drugcharacterization": "2", "drugstartdate": "20250301", "openfda": {"generic_name": ["OBINUTUZUMAB"]}},
                 ],
             },
         },
-        # Independent German AML patient
         {
-            "safetyreportid": "2001", "safetyreportversion": "1", "occurcountry": "DE",
-            "receiptdate": "20250320", "companynumb": "DE-HOSP-2025-002",
+            "safetyreportid": "2002", "safetyreportversion": "1", "occurcountry": "DE",
+            "receiptdate": "20250321", "companynumb": "DE-HOSP-2025-002", "seriousnessdeath": "1",
             "patient": {
                 "patientsex": "2", "patientonsetage": "64", "patientonsetageunit": "801",
                 "reaction": [{"reactionmeddrapt": "FEBRILE NEUTROPENIA"}],
-                "drug": [
-                    {"medicinalproduct": "VENCLEXTA", "drugcharacterization": "1", "drugstartdate": "20250301", "drugenddate": "20250310", "openfda": {"generic_name": ["VENETOCLAX"]}},
-                    {"medicinalproduct": "VIDAZA", "drugcharacterization": "2", "drugstartdate": "20250301", "drugenddate": "20250307", "openfda": {"generic_name": ["AZACITIDINE"]}},
-                ],
+                "drug": [{"medicinalproduct": "VENCLEXTA", "drugcharacterization": "1", "openfda": {"generic_name": ["VENETOCLAX"]}}],
             },
         },
     ]
 
     p_fwd = collapse_by_safetyreportid(synthetic_raw, "venetoclax", ("obinutuzumab",))
     p_rev = collapse_by_safetyreportid(_reverse_raw_and_inner(synthetic_raw), "venetoclax", ("obinutuzumab",))
-    assert p_fwd == p_rev, "Equal-version / inner patient.drug[] order-invariance FAILED!"
+    assert p_fwd == p_rev, "Equal-version / inner patient.drug[] / unrounded-age order-invariance FAILED!"
 
     reps_fwd, cl_fwd = deduplicate_union_find(p_fwd)
     reps_rev, cl_rev = deduplicate_union_find(list(reversed(p_rev)))
-    assert cl_fwd == cl_rev == [["1001", "1002", "1003"], ["2001"]], f"Union-Find clustering mismatch: {cl_fwd} vs {cl_rev}"
-    assert [r["rid"] for r in reps_fwd] == [r["rid"] for r in reps_rev] == ["1001", "2001"], "Canonical rep mismatch!"
-    assert reps_fwd[0]["end_days"] == 5 and reps_fwd[0]["co_overlap"] is True, "Per-course interval timing failed!"
+    assert cl_fwd == cl_rev == [["1001", "1002"], ["2001", "2002"]], f"Union-Find COMP101 bridge failed: {cl_fwd}"
+    assert reps_fwd[0]["death"] is True and reps_fwd[1]["death"] is True, "Cluster-level logical-OR death failed!"
+    assert reps_fwd[0]["span_days"] == 15, f"Total treatment span failed (expected 15d, got {reps_fwd[0]['span_days']})"
+    assert reps_fwd[0]["co_overlap_class"] == "both_ends_overlap", "Both-ends overlap classification failed!"
+    assert reps_fwd[1]["co_overlap_class"] == "start_only_overlap", "Start-only overlap classification failed!"
 
-    # Test 2: Global-total empty-results truncation guard
+    # Test punctuation-normalized sonrotoclax alias ('BGB?11417.') & missing age unit rejection
+    sonro_punct = {
+        "safetyreportid": "3001", "safetyreportversion": "1", "occurcountry": "AU",
+        "receiptdate": "20250401", "patient": {
+            "patientsex": "1", "patientonsetage": "65", "patientonsetageunit": "",
+            "reaction": [{"reactionmeddrapt": "FEBRILE NEUTROPENIA"}],
+            "drug": [{"medicinalproduct": "BGB?11417.", "drugcharacterization": "1", "drugstartdate": "20250301", "drugenddate": "20250315"}],
+        },
+    }
+    sp = parse_raw_faers_record(sonro_punct, "sonrotoclax")
+    assert sp is not None and sp["exact_suspect"] is True and sp["span_days"] == 14 and sp["age_y"] is None, "Punctuation alias or missing age-unit check failed!"
+
+    # Test global & page-N truncation guards + log-space Fisher/BH-FDR + Haldane CI
     def mock_bad_global(_url):
         return {"meta": {"results": {"total": 19500000}}, "results": []}
     raised_g = False
@@ -847,80 +1002,70 @@ def verify_order_invariance_and_guards():
         raised_g = True
     assert raised_g, "faers_count failed to raise RuntimeError on global total>0 with empty results"
 
-    # Test 3: Page-N empty-page silent-truncation guard (page 1 ok, page 2 ok, page 3 empty while skip < total)
     calls = {"n": 0}
     def mock_bad_page_n(_url):
         calls["n"] += 1
         if calls["n"] in (1, 2):
-            return {
-                "meta": {"results": {"total": 350}},
-                "results": [{"safetyreportid": str(900 + calls["n"]), "safetyreportversion": "1", "patient": {"drug": [], "reaction": []}}],
-            }
+            return {"meta": {"results": {"total": 350}}, "results": [{"safetyreportid": str(900 + calls["n"]), "safetyreportversion": "1", "patient": {"drug": [], "reaction": []}}]}
         return {"meta": {"results": {"total": 350}}, "results": []}
     raised_p = False
     try:
         audit_case_series("mock_test_pageN", "dummy", "venetoclax", max_pages=4, fetcher=mock_bad_page_n)
     except RuntimeError:
         raised_p = True
-    assert raised_p, "audit_case_series failed to raise RuntimeError on page-N empty results with skip < total"
+    assert raised_p, "audit_case_series failed to raise RuntimeError on page-N empty results"
 
-    # Test 4: Exact log-space Fisher p-value accuracy & zero-underflow guard + log-space BH-FDR
     _, p_std = fisher_exact([[45, 955], [15, 985]], alternative="two-sided")
     lp_std = exact_fisher_two_sided_log10p(45, 955, 15, 985)
-    assert abs(lp_std - math.log10(p_std)) < 1e-6, f"Log-space Fisher mismatch: {lp_std} vs {math.log10(p_std)}"
+    assert abs(lp_std - math.log10(p_std)) < 1e-6
     lp_extreme = exact_fisher_two_sided_log10p(3000, 7000, 200, 19800)
-    assert lp_extreme < -500.0 and format_log10_sci(lp_extreme) != "0.0000e+00", "Log-space Fisher underflowed!"
+    assert lp_extreme < -500.0 and format_log10_sci(lp_extreme) != "0.0000e+00"
     qs_test = bh_fdr_log10([lp_extreme, lp_std, -0.3])
-    assert qs_test[0] < -500.0 and qs_test[0] <= qs_test[1] <= qs_test[2] <= 0.0, "Log-space BH-FDR failed!"
-
-    # Test 5: Haldane 0.5-continuity CI on zero cell
+    assert qs_test[0] < -500.0 and qs_test[0] <= qs_test[1] <= qs_test[2] <= 0.0
     pct0, ror0, lo0, hi0, prr0, ic0 = stats_2x2(0, 50, 100, 10000)
-    assert pct0 == 0.0 and lo0 is not None and hi0 is not None and 0.0 < lo0 < ror0 < hi0, "Haldane 0.5 CI failed!"
+    assert pct0 == 0.0 and 0.0 < lo0 < ror0 < hi0
 
     print(
-        "[PASS] Unit tests verified: top-level + inner patient.drug[] reversal, equal-version ties, "
-        "duplicatenumb/companynumb Union-Find, patientonsetageunit, log-space Fisher/BH-FDR, Haldane 0.5 CIs, "
-        "and global/page-N silent-truncation guards."
+        "[PASS] Unit tests verified: COMP101/COMP202 bridge preservation, cluster-level death OR, "
+        "unrounded age invariance, punctuation-normalized BGB?11417. alias, total treatment span, "
+        "both-ends vs start-only overlap, log-space Fisher/BH-FDR, Haldane CIs & truncation guards."
     )
 
 
-def verify_zero_indication_leakage():
-    """Verify strict CLL_Only and AML_Only strata have ZERO cross-indication, CML, or SCLC leakage live on OpenFDA."""
-    checks = [
-        (
-            "CLL_Only vs CML/SCLC/AML leak",
-            f'({CLL_ONLY_IND}) AND (patient.drug.drugindication:"chronic myeloid leukaemia" OR '
-            f'patient.drug.drugindication:"chronic myelogenous leukaemia" OR '
-            f'patient.drug.drugindication:"small cell lung cancer" OR '
-            f'patient.drug.drugindication:"acute myeloid")',
-        ),
-        (
-            "AML_Only vs CML/SCLC/CLL leak",
-            f'({AML_ONLY_IND}) AND (patient.drug.drugindication:"chronic myeloid leukaemia" OR '
-            f'patient.drug.drugindication:"chronic myelogenous leukaemia" OR '
-            f'patient.drug.drugindication:"small cell lung cancer" OR '
-            f'patient.drug.drugindication:"chronic lymphocytic")',
-        ),
-        (
-            "CLL_Only AND AML_Only mutual exclusion",
-            f"({CLL_ONLY_IND}) AND ({AML_ONLY_IND})",
-        ),
-    ]
-    for label, q in checks:
-        cnt = faers_count(q)
-        assert cnt == 0, f"Zero-leakage check FAILED for {label}: found {cnt} leaked reports!"
-        print(f"  [PASS] Zero-leakage check ({label}): {cnt} reports")
+def audit_indication_exclusions() -> dict:
+    """Log exact audited report counts removed by the competing-malignancy exclusion clauses (never claiming zero global co-morbidity)."""
+    cll_raw = faers_count(CLL_RAW_IND)
+    cll_res = faers_count(CLL_ONLY_IND)
+    aml_raw = faers_count(AML_RAW_IND)
+    aml_res = faers_count(AML_ONLY_IND)
+    cross = faers_count(f"({CLL_ONLY_IND}) AND ({AML_ONLY_IND})")
+    assert cross == 0, f"Unexpected overlap between CLL_Only and AML_Only: {cross}"
+    info = {
+        "cll_raw_mentions": cll_raw,
+        "cll_restricted": cll_res,
+        "cll_excluded_competing_malignancies": cll_raw - cll_res,
+        "aml_raw_mentions": aml_raw,
+        "aml_restricted": aml_res,
+        "aml_excluded_competing_malignancies": aml_raw - aml_res,
+        "cll_aml_mutual_overlap": cross,
+    }
+    print(f"  [AUDIT] CLL report-level mentions: {cll_raw:,} -> restricted CLL_Only: {cll_res:,} (excluded {cll_raw - cll_res:,} competing hematologic/solid mentions)")
+    print(f"  [AUDIT] AML report-level mentions (excl. APL): {aml_raw:,} -> restricted AML_Only: {aml_res:,} (excluded {aml_raw - aml_res:,} competing hematologic/solid mentions)")
+    print(f"  [AUDIT] Mutual CLL_Only AND AML_Only overlap: {cross}")
+    return info
 
 
 def audit_case_series(
     series_label: str,
     search_q: str,
-    primary_drug_token: str,
+    primary_drug_tokens: str | tuple[str, ...],
     max_pages: int = 5,
     co_drug_tokens: tuple[str, ...] | None = None,
+    expected_ind_keywords: tuple[str, ...] | None = None,
     fetcher=None,
 ) -> dict:
-    """Download up to max_pages*100 FAERS records with strict page-N empty guards, Union-Find dedup, and per-course timing."""
+    """Download up to max_pages*100 FAERS records with strict page-N guards, Union-Find dedup, cluster-OR severity,
+    total treatment span, separated both-ends vs start-only overlap, and residual co-malignancy / dose audits."""
     fetch_fn = fetch_json if fetcher is None else fetcher
     raw_downloaded: list[dict] = []
     total_reported = 0
@@ -940,29 +1085,23 @@ def audit_case_series(
             raise RuntimeError(f"Invalid OpenFDA results list for {url}: {str(d)[:200]}")
         if not res:
             if skip < min(total_reported, max_pages * 100):
-                raise RuntimeError(
-                    f"Silent OpenFDA pagination truncation: total={total_reported} > skip={skip} "
-                    f"but page {page + 1} returned empty results=[] for {url}"
-                )
+                raise RuntimeError(f"Silent OpenFDA pagination truncation: total={total_reported} > skip={skip} for {url}")
             break
-
         raw_downloaded.extend(res)
         if skip + 100 >= total_reported:
             break
 
-    raw_recs = collapse_by_safetyreportid(raw_downloaded, primary_drug_token, co_drug_tokens)
+    raw_recs = collapse_by_safetyreportid(raw_downloaded, primary_drug_tokens, co_drug_tokens, expected_ind_keywords)
     if total_reported > 0 and not raw_recs:
         raise RuntimeError(f"Malformed OpenFDA pagination for {series_label}: total={total_reported} > 0 but 0 records parsed")
 
     dedup_reps, clusters = deduplicate_union_find(raw_recs)
 
-    # Live invariance check on EVERY real cohort: reverse BOTH top-level list AND inner patient.drug[] / reaction[] arrays!
-    raw_recs_rev = collapse_by_safetyreportid(_reverse_raw_and_inner(raw_downloaded), primary_drug_token, co_drug_tokens)
+    # Live order-invariance verification on every real cohort
+    raw_recs_rev = collapse_by_safetyreportid(_reverse_raw_and_inner(raw_downloaded), primary_drug_tokens, co_drug_tokens, expected_ind_keywords)
     dedup_rev, clusters_rev = deduplicate_union_find(list(reversed(raw_recs_rev)))
-    assert raw_recs == raw_recs_rev, f"Inner patient.drug[] order-invariance violated on live cohort {series_label}!"
-    assert clusters == clusters_rev and [r["rid"] for r in dedup_reps] == [r["rid"] for r in dedup_rev], (
-        f"Union-Find order-invariance violated on live cohort {series_label}!"
-    )
+    assert raw_recs == raw_recs_rev, f"Inner patient.drug[] order-invariance violated on {series_label}!"
+    assert clusters == clusters_rev and [r["rid"] for r in dedup_reps] == [r["rid"] for r in dedup_rev], f"UF invariance violated on {series_label}!"
 
     n_raw = len(raw_recs)
     n_dedup = len(dedup_reps)
@@ -973,29 +1112,60 @@ def audit_case_series(
 
     def summarize_group(grp: list[dict]) -> dict:
         n = len(grp)
-        ed = [g["end_days"] for g in grp if g["end_days"] is not None]
+        spans = [g["span_days"] for g in grp if g["span_days"] is not None]
+        max_cs = [g["max_course_days"] for g in grp if g["max_course_days"] is not None]
         rd = [g["rec_days"] for g in grp if g["rec_days"] is not None]
-        ov_known = [g["co_overlap"] for g in grp if g["co_overlap"] is not None]
+        ov_cls = [g["co_overlap_class"] for g in grp if g["co_overlap_class"] is not None]
+        ov_both = sum(1 for x in ov_cls if x == "both_ends_overlap")
+        ov_start = sum(1 for x in ov_cls if x == "start_only_overlap")
+        ov_disj = sum(1 for x in ov_cls if x == "disjoint_both_ends")
+        ov_insuf = sum(1 for x in ov_cls if x == "insufficient_ends")
         pt_ctr = Counter(pt for g in grp for pt in g["pts_set"])
         ctry_ctr = Counter(g["country"] or "UNSPECIFIED" for g in grp)
         death_n = sum(g["death"] for g in grp)
+        rep_death_n = sum(g.get("rep_death", g["death"]) for g in grp)
         hosp_n = sum(g["hosp"] for g in grp)
         lt_n = sum(g["lt"] for g in grp)
+        ind_linked_n = sum(g["index_drug_has_ind"] for g in grp)
+        # Dose compliance audit on primary drug (<=100 mg vs >=350 mg mentions)
+        dose_le100 = sum(1 for g in grp if g["dose_mgs"] and max(g["dose_mgs"]) <= 100.0)
+        dose_ge350 = sum(1 for g in grp if g["dose_mgs"] and max(g["dose_mgs"]) >= 350.0)
+        dose_parsed = sum(1 for g in grp if g["dose_mgs"])
+        # Audit residual non-qualifying malignancy indications present in downloaded records
+        mal_kw = ("CARCINOMA", "CANCER", "MELANOMA", "SARCOMA", "MYELOMA", "LYMPHOMA", "MYELODYSPLASTIC", "RICHTER", "MYELOMONOCYTIC", "MYELOFIBROSIS")
+        residual_mal = Counter()
+        for g in grp:
+            for ind in g["all_indications"]:
+                il = ind.lower()
+                if expected_ind_keywords and any(k in il for k in expected_ind_keywords):
+                    continue
+                if any(w in ind for w in mal_kw):
+                    residual_mal[ind] += 1
         return {
             "n": n,
             "exact_suspect_n": sum(g["exact_suspect"] for g in grp),
-            "all_cause_death_n": death_n,
-            "all_cause_death_pct": round(100.0 * death_n / n, 1) if n else 0.0,
+            "index_drug_ind_linked_n": ind_linked_n,
+            "all_cause_death_cluster_or_n": death_n,
+            "all_cause_death_cluster_or_pct": round(100.0 * death_n / n, 1) if n else 0.0,
+            "all_cause_death_rep_only_n": rep_death_n,
             "hosp_n": hosp_n,
             "hosp_pct": round(100.0 * hosp_n / n, 1) if n else 0.0,
             "lt_n": lt_n,
             "lt_pct": round(100.0 * lt_n / n, 1) if n else 0.0,
-            "explicit_course_n": len(ed),
-            "median_course_days": round(statistics.median(ed), 1) if ed else None,
+            "explicit_span_n": len(spans),
+            "median_treatment_span_days": round(statistics.median(spans), 1) if spans else None,
+            "median_max_course_days": round(statistics.median(max_cs), 1) if max_cs else None,
             "receipt_fallback_n": len(rd),
             "median_receipt_days": round(statistics.median(rd), 1) if rd else None,
-            "co_overlap_known_n": len(ov_known),
-            "co_overlap_true_n": sum(bool(x) for x in ov_known),
+            "co_overlap_known_n": len(ov_cls),
+            "co_overlap_both_ends_n": ov_both,
+            "co_overlap_start_only_n": ov_start,
+            "co_overlap_disjoint_both_ends_n": ov_disj,
+            "co_overlap_insufficient_ends_n": ov_insuf,
+            "dose_parsed_n": dose_parsed,
+            "dose_le100_n": dose_le100,
+            "dose_ge350_n": dose_ge350,
+            "residual_other_malignancies": dict(residual_mal.most_common(6)),
             "top_countries": dict(ctry_ctr.most_common(5)),
             "top_pts": dict(pt_ctr.most_common(8)),
         }
@@ -1003,12 +1173,20 @@ def audit_case_series(
     s_raw = summarize_group(raw_recs)
     s_ded = summarize_group(dedup_reps)
     print(
-        f"  CASE [{series_label:28s}] api={total_reported:5d} | uniq_id={n_raw:3d} -> UF_dedup={n_dedup:3d} "
-        f"(-{n_dups_removed} dups, {dup_pct:4.1f}%, {n_multi_clusters} clusters, max={max_cluster}) | "
-        f"all_cause_death={s_ded['all_cause_death_n']}/{n_dedup} ({s_ded['all_cause_death_pct']:4.1f}%) | "
+        f"  CASE [{series_label:24s}] api={total_reported:5d} | uniq={n_raw:3d} -> UF={n_dedup:3d} "
+        f"(-{n_dups_removed} dups, {dup_pct:4.1f}%) | suspect={s_ded['exact_suspect_n']}/{n_dedup} | "
+        f"death_OR={s_ded['all_cause_death_cluster_or_n']}/{n_dedup} ({s_ded['all_cause_death_cluster_or_pct']:4.1f}%, rep={s_ded['all_cause_death_rep_only_n']}) | "
         f"hosp={s_ded['hosp_n']}/{n_dedup} ({s_ded['hosp_pct']:4.1f}%) | "
-        f"med_course={s_ded['median_course_days']}d (n={s_ded['explicit_course_n']})"
+        f"med_span={s_ded['median_treatment_span_days']}d (maxC={s_ded['median_max_course_days']}d, n={s_ded['explicit_span_n']})"
     )
+    if co_drug_tokens:
+        print(
+            f"       -> Overlap (n={s_ded['co_overlap_known_n']}): both_ends={s_ded['co_overlap_both_ends_n']}, "
+            f"start_only={s_ded['co_overlap_start_only_n']}, disjoint={s_ded['co_overlap_disjoint_both_ends_n']}, "
+            f"insuff_ends={s_ded['co_overlap_insufficient_ends_n']} | Dose audit: parsed={s_ded['dose_parsed_n']}, <=100mg={s_ded['dose_le100_n']}, >=350mg={s_ded['dose_ge350_n']}"
+        )
+    if expected_ind_keywords:
+        print(f"       -> Index-drug ind-linked={s_ded['index_drug_ind_linked_n']}/{n_dedup} | residual_mal={s_ded['residual_other_malignancies']}")
     return {
         "series": series_label,
         "api_total": total_reported,
@@ -1024,47 +1202,54 @@ def audit_case_series(
 
 
 def fetch_fda_labels() -> dict:
-    """Pull full untruncated 2025-2026 FDA SPL labels via NIH DailyMed REST API (zero OpenFDA rate consumption)."""
-    brands = ["VENCLEXTA", "BRUKINSA", "CALQUENCE", "IMBRUVICA", "JAYPIRCA", "GAZYVA"]
+    """Pull full untruncated 2026 FDA SPL XMLs via NIH DailyMed v2 REST API (including BEQALZI / sonrotoclax).
+    Caches by (brand, set_id) and raises RuntimeError if any required brand fails lookup."""
+    brands = ["VENCLEXTA", "BEQALZI", "BRUKINSA", "CALQUENCE", "IMBRUVICA", "JAYPIRCA", "GAZYVA"]
     labels = {}
     for b in brands:
         meta_url = f"https://dailymed.nlm.nih.gov/dailymed/services/v2/spls.json?drug_name={urllib.parse.quote(b)}&pagesize=3"
+        meta_cache = CACHE_DIR / f"dailymed_meta_{b.lower()}.json"
+        data = None
         try:
             req = urllib.request.Request(meta_url, headers={"User-Agent": "jmbailey-bio-bcl2/1.0"})
             with urllib.request.urlopen(req, timeout=25, context=SSL_CTX) as r:
                 data = json.loads(r.read().decode("utf-8")).get("data") or []
-            if not data:
-                continue
-            best = data[0]
-            sid = best["setid"]
-            xml_p = CACHE_DIR / f"dailymed_{b.lower()}.xml"
-            if not xml_p.exists():
-                xreq = urllib.request.Request(
-                    f"https://dailymed.nlm.nih.gov/dailymed/services/v2/spls/{sid}.xml",
-                    headers={"User-Agent": "jmbailey-bio-bcl2/1.0"},
-                )
-                with urllib.request.urlopen(xreq, timeout=30, context=SSL_CTX) as xr:
-                    xml_p.write_bytes(xr.read())
-            labels[b] = {
-                "set_id": sid,
-                "published_date": best.get("published_date"),
-                "title": best.get("title"),
-                "xml_bytes": xml_p.stat().st_size,
-            }
-            print(f"  LABEL [{b:10s}] published={best.get('published_date')} set_id={sid} ({xml_p.stat().st_size:,} B)")
+            if data:
+                meta_cache.write_text(json.dumps(data, indent=2), encoding="utf-8")
         except Exception as e:
-            print(f"  LABEL [{b:10s}] error: {e}")
+            if meta_cache.exists():
+                data = json.loads(meta_cache.read_text(encoding="utf-8"))
+            else:
+                raise RuntimeError(f"DailyMed SPL metadata fetch failed for required brand {b}: {e}") from e
+        if not data:
+            raise RuntimeError(f"No DailyMed SPL record returned for required brand {b}")
+        best = data[0]
+        sid = best["setid"]
+        xml_p = CACHE_DIR / f"dailymed_{b.lower()}_{sid}.xml"
+        if not xml_p.exists():
+            xreq = urllib.request.Request(
+                f"https://dailymed.nlm.nih.gov/dailymed/services/v2/spls/{sid}.xml",
+                headers={"User-Agent": "jmbailey-bio-bcl2/1.0"},
+            )
+            with urllib.request.urlopen(xreq, timeout=30, context=SSL_CTX) as xr:
+                xml_p.write_bytes(xr.read())
+        labels[b] = {
+            "set_id": sid,
+            "published_date": best.get("published_date"),
+            "title": best.get("title"),
+            "xml_bytes": xml_p.stat().st_size,
+        }
+        print(f"  LABEL [{b:10s}] published={best.get('published_date')} set_id={sid} ({xml_p.stat().st_size:,} B)")
     return labels
 
 
 def main():
     verify_order_invariance_and_guards()
 
-    print("\n=== ZERO-LEAKAGE INDICATION STRATIFICATION VERIFICATION ===")
-    verify_zero_indication_leakage()
+    print("\n=== INDICATION RESTRICTION & AUDITED EXCLUSION COUNTS ===")
+    ind_audit = audit_indication_exclusions()
 
     all_rows: list[dict] = []
-    # 1. Global FAERS disproportionality (all 10 drugs, 7 core AE clusters; Invasive_Fungal_Only audited directly in AML Azole DDI)
     core_aes = [k for k in AE_CLUSTERS if k != "Invasive_Fungal_Only"]
     global_ae_backup = dict(AE_CLUSTERS)
     AE_CLUSTERS.clear()
@@ -1072,17 +1257,13 @@ def main():
         AE_CLUSTERS[k] = global_ae_backup[k]
 
     all_rows.extend(run_cohort("Global", "", DRUGS))
-    # 2. Strict CLL_Only stratified disproportionality
     cll_drugs = [d for d in DRUGS if d[0] in ("venetoclax", "sonrotoclax", "ibrutinib", "acalabrutinib", "zanubrutinib", "pirtobrutinib", "obinutuzumab")]
     all_rows.extend(run_cohort("CLL_Only", CLL_ONLY_IND, cll_drugs))
-    # 3. Strict AML_Only stratified disproportionality
     aml_drugs = [d for d in DRUGS if d[0] in ("venetoclax", "azacitidine", "sonrotoclax", "navitoclax")]
     all_rows.extend(run_cohort("AML_Only", AML_ONLY_IND, aml_drugs))
 
-    # Restore Invasive_Fungal_Only for targeted AML Azole DDI analysis
     AE_CLUSTERS["Invasive_Fungal_Only"] = global_ae_backup["Invasive_Fungal_Only"]
 
-    # 4. Strictly disjoint Fisher exact head-to-head & real-world stratified DDI contrasts (with global BH-FDR q-values)
     print("\n=== STRICTLY DISJOINT STRATIFIED FISHER EXACT CONTRASTS & DDIs ===")
     ven_s = f'({DRUG_Q["venetoclax"]} AND patient.drug.drugcharacterization:1)'
     aza_s = f'({DRUG_Q["azacitidine"]} AND patient.drug.drugcharacterization:1)'
@@ -1091,7 +1272,7 @@ def main():
     zan_s = f'({DRUG_Q["zanubrutinib"]} AND patient.drug.drugcharacterization:1)'
 
     ddi_specs = [
-        # A. CLL vs AML indication divergence within Venetoclax (strictly disjoint indications!)
+        # A. CLL vs AML indication divergence within Venetoclax
         ("CLL_vs_AML", "Ven_CLL_Only", "Ven_AML_Only", "Tumor_Lysis_Syndrome",
          f"({CLL_ONLY_IND}) AND {ven_s}", f"({AML_ONLY_IND}) AND {ven_s}"),
         ("CLL_vs_AML", "Ven_CLL_Only", "Ven_AML_Only", "Febrile_Neutropenia",
@@ -1101,31 +1282,30 @@ def main():
         ("CLL_vs_AML", "Ven_CLL_Only", "Ven_AML_Only", "Thrombocytopenia",
          f"({CLL_ONLY_IND}) AND {ven_s}", f"({AML_ONLY_IND}) AND {ven_s}"),
 
-        # B. AML_Only Venetoclax + Strong CYP3A4i Azoles (Posaconazole/Voriconazole/Itraconazole) vs No-Azole Venetoclax
+        # B. AML_Only Venetoclax + Strong/Moderate CYP3A4i Azoles (strictly mutually exclusive single-azole arms!)
         ("AML_Only", "Ven+StrongCYP3A4i_Azole", "Ven_NoAzole", "Febrile_Neutropenia",
-         f"({AML_ONLY_IND}) AND {ven_s} AND ({STRONG_AZOLE_Q})",
-         f"({AML_ONLY_IND}) AND {ven_s} AND NOT ({ANY_AZOLE_Q})"),
+         f"({AML_ONLY_IND}) AND {ven_s} AND {STRONG_AZOLE_Q}",
+         f"({AML_ONLY_IND}) AND {ven_s} AND NOT {ANY_AZOLE_Q}"),
         ("AML_Only", "Ven+StrongCYP3A4i_Azole", "Ven_NoAzole", "Severe_Cytopenias",
-         f"({AML_ONLY_IND}) AND {ven_s} AND ({STRONG_AZOLE_Q})",
-         f"({AML_ONLY_IND}) AND {ven_s} AND NOT ({ANY_AZOLE_Q})"),
+         f"({AML_ONLY_IND}) AND {ven_s} AND {STRONG_AZOLE_Q}",
+         f"({AML_ONLY_IND}) AND {ven_s} AND NOT {ANY_AZOLE_Q}"),
         ("AML_Only", "Ven+StrongCYP3A4i_Azole", "Ven_NoAzole", "Tumor_Lysis_Syndrome",
-         f"({AML_ONLY_IND}) AND {ven_s} AND ({STRONG_AZOLE_Q})",
-         f"({AML_ONLY_IND}) AND {ven_s} AND NOT ({ANY_AZOLE_Q})"),
+         f"({AML_ONLY_IND}) AND {ven_s} AND {STRONG_AZOLE_Q}",
+         f"({AML_ONLY_IND}) AND {ven_s} AND NOT {ANY_AZOLE_Q}"),
         ("AML_Only", "Ven+StrongCYP3A4i_Azole", "Ven_NoAzole", "Invasive_Fungal_Only",
-         f"({AML_ONLY_IND}) AND {ven_s} AND ({STRONG_AZOLE_Q})",
-         f"({AML_ONLY_IND}) AND {ven_s} AND NOT ({ANY_AZOLE_Q})"),
-        # Split Posaconazole (70 mg FDA cap) vs Voriconazole (100 mg cap) vs Fluconazole (200 mg moderate)
+         f"({AML_ONLY_IND}) AND {ven_s} AND {STRONG_AZOLE_Q}",
+         f"({AML_ONLY_IND}) AND {ven_s} AND NOT {ANY_AZOLE_Q}"),
         ("AML_Only", "Ven+Posaconazole", "Ven_NoAzole", "Febrile_Neutropenia",
-         f"({AML_ONLY_IND}) AND {ven_s} AND ({POSA_Q}) AND NOT ({VORI_Q})",
-         f"({AML_ONLY_IND}) AND {ven_s} AND NOT ({ANY_AZOLE_Q})"),
+         f"({AML_ONLY_IND}) AND {ven_s} AND ({POSA_Q}) AND NOT ({VORI_Q} OR {ITRA_Q} OR {FLUCO_Q})",
+         f"({AML_ONLY_IND}) AND {ven_s} AND NOT {ANY_AZOLE_Q}"),
         ("AML_Only", "Ven+Voriconazole", "Ven_NoAzole", "Febrile_Neutropenia",
-         f"({AML_ONLY_IND}) AND {ven_s} AND ({VORI_Q}) AND NOT ({POSA_Q})",
-         f"({AML_ONLY_IND}) AND {ven_s} AND NOT ({ANY_AZOLE_Q})"),
+         f"({AML_ONLY_IND}) AND {ven_s} AND ({VORI_Q}) AND NOT ({POSA_Q} OR {ITRA_Q} OR {FLUCO_Q})",
+         f"({AML_ONLY_IND}) AND {ven_s} AND NOT {ANY_AZOLE_Q}"),
         ("AML_Only", "Ven+Fluconazole_Mod", "Ven_NoAzole", "Febrile_Neutropenia",
-         f"({AML_ONLY_IND}) AND {ven_s} AND ({FLUCO_Q}) AND NOT ({STRONG_AZOLE_Q})",
-         f"({AML_ONLY_IND}) AND {ven_s} AND NOT ({ANY_AZOLE_Q})"),
+         f"({AML_ONLY_IND}) AND {ven_s} AND ({FLUCO_Q}) AND NOT {STRONG_AZOLE_Q}",
+         f"({AML_ONLY_IND}) AND {ven_s} AND NOT {ANY_AZOLE_Q}"),
 
-        # C. AML_Only Venetoclax+Azacitidine vs Disjoint Azacitidine Monotherapy (excluding Venetoclax)
+        # C. AML_Only Venetoclax+Azacitidine vs Disjoint Azacitidine (excluding Venetoclax)
         ("AML_Only", "Ven+Azacitidine", "Azacitidine_NoVen", "Febrile_Neutropenia",
          f"({AML_ONLY_IND}) AND {ven_s} AND ({DRUG_Q['azacitidine']})",
          f"({AML_ONLY_IND}) AND {aza_s} AND NOT ({DRUG_Q['venetoclax']})"),
@@ -1156,7 +1336,7 @@ def main():
          f"({CLL_ONLY_IND}) AND {ven_s} AND ({DRUG_Q['ibrutinib']}) AND NOT ({DRUG_Q['acalabrutinib']} OR {DRUG_Q['zanubrutinib']})",
          f"({CLL_ONLY_IND}) AND {ven_s} AND ({DRUG_Q['acalabrutinib']} OR {DRUG_Q['zanubrutinib']}) AND NOT ({DRUG_Q['ibrutinib']})"),
 
-        # E. CLL_Only Disjoint Venetoclax (No BTKi) vs Ibrutinib (No Ven) & Acalabrutinib (No Ven) & Zanubrutinib (No Ven)
+        # E. CLL_Only Disjoint Venetoclax (No BTKi) vs BTKi (No Ven)
         ("CLL_Only", "Ven_NoBTKi", "Ibrutinib_NoVen", "Tumor_Lysis_Syndrome",
          f"({CLL_ONLY_IND}) AND {ven_s} AND NOT ({ANY_BTKI_Q})",
          f"({CLL_ONLY_IND}) AND {ibr_s} AND NOT ({DRUG_Q['venetoclax']})"),
@@ -1170,7 +1350,7 @@ def main():
          f"({CLL_ONLY_IND}) AND {zan_s} AND NOT ({DRUG_Q['venetoclax']})",
          f"({CLL_ONLY_IND}) AND {ven_s} AND NOT ({ANY_BTKI_Q})"),
 
-        # F. Global Platelet-Sparing Selectivity Benchmark: Navitoclax vs Venetoclax & Sonrotoclax (disjoint!)
+        # F. Global Platelet Selectivity Benchmark: Navitoclax vs Venetoclax & Sonrotoclax vs Venetoclax (disjoint)
         ("Global", "Navitoclax_NoVen", "Venetoclax_NoNavi", "Thrombocytopenia",
          f"({DRUG_Q['navitoclax']} AND patient.drug.drugcharacterization:1) AND NOT ({DRUG_Q['venetoclax']})",
          f"{ven_s} AND NOT ({DRUG_Q['navitoclax']})"),
@@ -1187,7 +1367,6 @@ def main():
         if lp is not None:
             ddi_log10_ps.append((idx_d, lp))
 
-    # Apply exact log-space Benjamini-Hochberg FDR across ALL tested disjoint DDI Fisher contrasts
     log10_qs = bh_fdr_log10([lp for _, lp in ddi_log10_ps])
     thresh_log10 = math.log10(0.05)
     for (idx_d, lp), lq in zip(ddi_log10_ps, log10_qs):
@@ -1204,38 +1383,41 @@ def main():
           f"{sum(1 for r in ddi_rows if r['signal'] == 'FDR_SIGNIFICANT')} FDR_SIGNIFICANT (q<0.05), "
           f"{sum(1 for r in ddi_rows if r['signal'] == 'NOMINAL_ONLY')} NOMINAL_ONLY.")
 
-    # 5. Case-level severity, all-cause death-flagged counts, Union-Find duplicate forensics & per-course timing
-    print("\n=== CASE-LEVEL UNION-FIND DUPLICATE FORENSICS, ALL-CAUSE DEATH FLAGS & PER-COURSE TIMING ===")
+    print("\n=== CASE-LEVEL UNION-FIND DUPLICATE FORENSICS, CLUSTER-OR SEVERITY & TREATMENT SPAN ===")
+    cll_kws = ("chronic lymphocytic", "small lymphocytic")
+    aml_kws = ("acute myeloid", "acute myelogenous", "acute monocytic", "acute myelomonocytic")
     case_audits = [
         audit_case_series(
             "Ven_CLL_TLS",
             f"({CLL_ONLY_IND}) AND {ven_s} AND ({ae_expr(AE_CLUSTERS['Tumor_Lysis_Syndrome'])})",
-            "venetoclax", max_pages=3,
+            DRUG_ALIASES["venetoclax"], max_pages=3, expected_ind_keywords=cll_kws,
         ),
         audit_case_series(
             "Ven_AML_TLS",
             f"({AML_ONLY_IND}) AND {ven_s} AND ({ae_expr(AE_CLUSTERS['Tumor_Lysis_Syndrome'])})",
-            "venetoclax", max_pages=3,
+            DRUG_ALIASES["venetoclax"], max_pages=3, expected_ind_keywords=aml_kws,
         ),
         audit_case_series(
             "Ven_AML_FebNeutropenia",
             f"({AML_ONLY_IND}) AND {ven_s} AND ({ae_expr(AE_CLUSTERS['Febrile_Neutropenia'])})",
-            "venetoclax", max_pages=3,
+            DRUG_ALIASES["venetoclax"], max_pages=3, expected_ind_keywords=aml_kws,
         ),
         audit_case_series(
             "Ven_AML_StrongAzole_FN",
-            f"({AML_ONLY_IND}) AND {ven_s} AND ({STRONG_AZOLE_Q}) AND ({ae_expr(AE_CLUSTERS['Febrile_Neutropenia'])})",
-            "venetoclax", max_pages=3, co_drug_tokens=("posaconazole", "voriconazole", "itraconazole"),
+            f"({AML_ONLY_IND}) AND {ven_s} AND {STRONG_AZOLE_Q} AND ({ae_expr(AE_CLUSTERS['Febrile_Neutropenia'])})",
+            DRUG_ALIASES["venetoclax"], max_pages=3,
+            co_drug_tokens=("posaconazole", "voriconazole", "itraconazole"),
+            expected_ind_keywords=aml_kws,
         ),
         audit_case_series(
             "Sonrotoclax_All_Census",
             f"({DRUG_Q['sonrotoclax']} AND patient.drug.drugcharacterization:1)",
-            "sonrotoclax", max_pages=2,
+            DRUG_ALIASES["sonrotoclax"], max_pages=2,
         ),
         audit_case_series(
             "Navitoclax_All_Census",
             f"({DRUG_Q['navitoclax']} AND patient.drug.drugcharacterization:1)",
-            "navitoclax", max_pages=3,
+            DRUG_ALIASES["navitoclax"], max_pages=3,
         ),
     ]
     for ca in case_audits:
@@ -1245,27 +1427,34 @@ def main():
             "cohort": ca["series"],
             "drug": ca["series"].split("_")[0].lower(),
             "comparator": f"UF_dups_removed={ca['probable_dups_removed']}/{ca['unique_safetyreportid_n']}({ca['probable_dup_pct']}%)",
-            "ae": f"clusters={ca['multi_case_clusters']};max={ca['max_cluster_size']};med_course={ds['median_course_days']}d(n={ds['explicit_course_n']});ov={ds['co_overlap_true_n']}/{ds['co_overlap_known_n']}",
-            "a": ds["all_cause_death_n"],
+            "ae": (
+                f"clusters={ca['multi_case_clusters']};max={ca['max_cluster_size']};"
+                f"med_span={ds['median_treatment_span_days']}d(n={ds['explicit_span_n']});"
+                f"ov_both={ds['co_overlap_both_ends_n']};ov_start={ds['co_overlap_start_only_n']}/{ds['co_overlap_known_n']}"
+            ),
+            "a": ds["all_cause_death_cluster_or_n"],
             "n_drug": ca["uf_dedup_n"],
             "n_ae_or_comp_a": ds["hosp_n"],
             "n_cohort_or_comp_n": ca["api_total"],
-            "pct": ds["all_cause_death_pct"],
+            "pct": ds["all_cause_death_cluster_or_pct"],
             "comp_pct": ds["hosp_pct"],
             "ror_or_or": ds["lt_n"],
             "ci_lo": ds["lt_pct"],
             "ci_hi": ca["unique_safetyreportid_n"],
             "prr": ds["exact_suspect_n"],
-            "ic025": "",
+            "ic025": ds["all_cause_death_rep_only_n"],
             "fisher_p": "",
             "fisher_q": "",
-            "signal": "UF_VERIFIED",
+            "signal": "UF_CLUSTER_OR_VERIFIED",
         })
 
-    (CACHE_DIR / "case_audits_summary.json").write_text(json.dumps(case_audits, indent=2, default=str), encoding="utf-8")
+    (CACHE_DIR / "case_audits_summary.json").write_text(
+        json.dumps({"openfda_last_updated": sorted(_LAST_UPDATED_DATES), "indication_audit": ind_audit, "case_audits": case_audits}, indent=2, default=str),
+        encoding="utf-8",
+    )
 
-    # 6. Full untruncated 2025-2026 FDA SPL labels
-    print("\n=== FETCHING FULL 2025-2026 FDA SPL LABELS ===")
+    print(f"\nOpenFDA meta.last_updated observed: {sorted(_LAST_UPDATED_DATES)}")
+    print("\n=== FETCHING FULL 2026 FDA SPL LABELS (INCL. BEQALZI) ===")
     lbls = fetch_fda_labels()
     (CACHE_DIR / "labels_meta.json").write_text(json.dumps(lbls, indent=2), encoding="utf-8")
 

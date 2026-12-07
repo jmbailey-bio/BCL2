@@ -1,27 +1,50 @@
 """Standalone offline RDKit physicochemical validation, embedded RCSB CCD bond-order-strict exit-atom
-and CIP stereochemical verification (with automated negative-control AssertionError tests), and
-uniformly scaled 300-DPI 2D structure rendering for clinical BCL2 inhibitors and 6 platelet-sparing PROTACs."""
+(automorphism-safe with uniquify=False + canonical & randomized SMILES round-trip testing), modern CIP
+stereochemical verification (useLegacyImplementation=False, incl. explicit trans-(1r,4r) 1,4-cyclohexane
+geometry in sonrotoclax/BEQALZI and all sonrotoclax PROTACs, intact glutarimide/VH032 SMARTS, and 6
+automated negative-control AssertionError unit tests), realistic 8-9 atom PEG2 spacers, and uniformly
+horizontally aligned 300-DPI 2D structure rendering (Figure 4).
+
+Notes on computational descriptor definitions:
+  - basic_amines is a structural SMARTS count (excludes sulfonamides, acylsulfonamides, amides, and aromatic N;
+    does not model aqueous pKa or pH-7.4 ionization state).
+  - platelet_sparing_tier is a rule-based structural design classification (Asp103 warhead + VHL/CRBN recruiter),
+    NOT experimental platelet viability validation.
+"""
 
 from __future__ import annotations
 
 import csv
+import math
+import random
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 from rdkit import Chem
-from rdkit.Chem import Crippen, Descriptors, Draw, rdCoordGen, rdDepictor, rdMolDescriptors
+from rdkit.Chem import Crippen, Descriptors, Draw, inchi, rdCoordGen, rdDepictor, rdMolDescriptors
 
 BASE_DIR = Path(__file__).resolve().parent
 FIG_DIR = BASE_DIR / "figures"
 FIG_DIR.mkdir(parents=True, exist_ok=True)
 
-# Official RCSB CCD canonical SMILES verified live from:
-#   6O0K/6O0L/6O0M/6O0P (LBM: venetoclax), 8HOG/8HOH/8HOI (98I: sonrotoclax/BGB-11417),
-#   8HTS (N2L: S-10r, 1.25 A), 4LVT/4QNQ (1XJ: navitoclax/ABT-263)
+# Official RCSB CCD / FDA BEQALZI SPL canonical isomeric SMILES:
+#   - 6O0K/6O0L/6O0M/6O0P (LBM: venetoclax; InChIKey LQBVNQSMGBZMKD-UHFFFAOYSA-N)
+#   - 8HOG/8HOH/8HOI (98I: sonrotoclax / BGB-11417 / BEQALZI, FDA May 13, 2026;
+#     explicit trans-(1r,4r)-4-hydroxy-4-methylcyclohexyl per 8HOG 3D coords & BEQALZI SPL §11;
+#     InChIKey ZQTKOYMWCCSKON-XKXNWSITSA-N)
+#   - 8HTS (N2L: preclinical analog S-10r, 1.25 A; InChIKey IVXFXSGHRVGVIZ-WBCKFURZSA-N)
+#   - 4LVT/4QNQ (1XJ: navitoclax / ABT-263; InChIKey JLYAXFNOILIKPP-KXQOOQHDSA-N)
 VENETOCLAX_SMI  = "CC1(C)CCC(CN2CCN(c3ccc(C(=O)NS(=O)(=O)c4ccc(NCC5CCOCC5)c([N+](=O)[O-])c4)c(Oc4cnc5[nH]ccc5c4)c3)CC2)=C(c2ccc(Cl)cc2)C1"
-SONROTOCLAX_SMI = "CC(C)c1ccccc1[C@@H]1CCCN1C1CC2(CCN(c3ccc(C(=O)NS(=O)(=O)c4ccc(NCC5CCC(C)(O)CC5)c([N+](=O)[O-])c4)c(Oc4cnc5[nH]ccc5c4)c3)CC2)C1"
+SONROTOCLAX_SMI = "CC(C)c1ccccc1[C@@H]1CCCN1C1CC2(CCN(c3ccc(C(=O)NS(=O)(=O)c4ccc(NC[C@H]5CC[C@](C)(O)CC5)c([N+](=O)[O-])c4)c(Oc4cnc5[nH]ccc5c4)c3)CC2)C1"
 S10R_SMI        = "O=C(NS(=O)(=O)c1ccc(NCC2CCOCC2)c([N+](=O)[O-])c1)c1ccc(N2CCC3(CC2)CC(N2CCC[C@H]2c2ccccc2C2CC2)C3)cc1Oc1cnc2[nH]ccc2c1"
 NAVITOCLAX_SMI  = "CC1(C)CCC(c2ccc(Cl)cc2)=C(CN2CCN(c3ccc(C(=O)NS(=O)(=O)c4ccc(N[C@H](CCN5CCOCC5)CSc5ccccc5)c(S(=O)(=O)C(F)(F)F)c4)cc3)CC2)C1"
+
+EXPECTED_REF_INCHIKEYS = {
+    "Venetoclax (Ref, 6O0K)":    "LQBVNQSMGBZMKD-UHFFFAOYSA-N",
+    "Sonrotoclax (Ref, 8HOG)":   "ZQTKOYMWCCSKON-XKXNWSITSA-N",
+    "S-10r (Ref, 8HTS 1.25 Å)":  "IVXFXSGHRVGVIZ-WBCKFURZSA-N",
+    "Navitoclax (Ref, 4LVT)":    "JLYAXFNOILIKPP-KXQOOQHDSA-N",
+}
 
 # Official RCSB CCD heavy-atom graphs WITH EXACT BOND ORDERS (LBM & 98I) so bond-order-strict
 # and regioisomer-strict exit-atom verification runs 100% offline on a fresh git checkout.
@@ -93,69 +116,84 @@ CCD_HEAVY_GRAPHS = {
 }
 
 # E3 ligase recruiter modules (amide-capped so recruiter contributes 0 basic amines):
-#  - VHL VH032 hydroxyproline amide: exact (S,R,S) stereocenters; platelet-sparing (minimal platelet VHL!)
-#  - CRBN lenalidomide C5-piperazine: racemic glutarimide (rapid physiological epimerization); IMiD MM/DLBCL synergy
+#  - VHL VH032 hydroxyproline amide: exact (S,R,S) stereocenters; platelet-sparing design rationale
+#  - CRBN lenalidomide C5-piperazine: racemic glutarimide (physiological epimerization); IMiD MM/DLBCL synergy
 VHL_AMIDE = "C(=O)N[C@@H](C(C)(C)C)C(=O)N6C[C@H](O)C[C@H]6C(=O)NCc6ccc(-c7scnc7C)cc6"
 CRBN_PIP  = "N6CCN(c7ccc8c(c7)CN(C7CCC(=O)NC7=O)C8=O)CC6"
 
-# Six platelet-sparing BCL2-selective PROTAC blueprints anchored strictly to verified high-SASA exit atoms:
-# Series 1: Venetoclax (6O0K LBM C34, THP C2: 34.7 A2 / 90.2%, 4.44 A clr, 21.7 A to K17; C-linked trans-(2R,4S)-carboxymethyl-THP -> 0 acetal/hemiaminal)
-VEN_C34_VHL  = f"CC1(C)CCC(CN2CCN(c3ccc(C(=O)NS(=O)(=O)c4ccc(NC[C@@H]5C[C@H](C{VHL_AMIDE})OCC5)c([N+](=O)[O-])c4)c(Oc4cnc5[nH]ccc5c4)c3)CC2)=C(c2ccc(Cl)cc2)C1"
-VEN_C34_CRBN = f"CC1(C)CCC(CN2CCN(c3ccc(C(=O)NS(=O)(=O)c4ccc(NC[C@@H]5C[C@H](CC(=O){CRBN_PIP})OCC5)c([N+](=O)[O-])c4)c(Oc4cnc5[nH]ccc5c4)c3)CC2)=C(c2ccc(Cl)cc2)C1"
+# Realistic 8-atom PEG2-acetyl spacers (clearing BCL-2 surface & matching 8FY1/DT2216 ternary linker reach;
+# zero labile acetal/hemiaminal bonds; 0 added basic amines):
+#   - On C-linked Ven-C34:  C + COCCOC + C(=O) = -(CH2)2-O-(CH2)2-O-CH2-C(=O)- (8 atoms incl. C=O)
+#   - On O-linked Sonro:    O + C + COCCOC + C(=O) = -O-(CH2)2-O-(CH2)2-O-CH2-C(=O)- (9 atoms incl. O & C=O; standard PEG2-acetyl)
+PEG2_VHL  = f"COCCOC{VHL_AMIDE}"
+PEG2_CRBN = f"COCCOCC(=O){CRBN_PIP}"
 
-# Series 2: Sonrotoclax K17-proximal P4-tail portal (8HOG/8HOH 98I OBP -OH: 26.1 A2 / 60.9%, 4.35 A clr, 17.3 A to K17; O-alkylated ether -> 0 new chiral centers, overcomes G101V/D103Y)
-SONRO_OBP_VHL  = f"CC(C)c1ccccc1[C@@H]1CCCN1C1CC2(CCN(c3ccc(C(=O)NS(=O)(=O)c4ccc(NCC5CCC(C)(OC{VHL_AMIDE})CC5)c([N+](=O)[O-])c4)c(Oc4cnc5[nH]ccc5c4)c3)CC2)C1"
-SONRO_OBP_CRBN = f"CC(C)c1ccccc1[C@@H]1CCCN1C1CC2(CCN(c3ccc(C(=O)NS(=O)(=O)c4ccc(NCC5CCC(C)(OCC(=O){CRBN_PIP})CC5)c([N+](=O)[O-])c4)c(Oc4cnc5[nH]ccc5c4)c3)CC2)C1"
+# Six platelet-sparing BCL-2-selective PROTAC blueprints anchored to verified high-SASA exit atoms:
+# Series 1: Venetoclax (6O0K LBM C34/C35 enantiotopic THP C2: 34.7 A2 / 90.2%, 4.44 A clr, 21.7 A to K17;
+#           exact trans-(2S,4S) C-linked PEG2-acetyl THP -> 0 acetal/hemiaminal)
+VEN_C34_VHL  = f"CC1(C)CCC(CN2CCN(c3ccc(C(=O)NS(=O)(=O)c4ccc(NC[C@@H]5C[C@@H](C{PEG2_VHL})OCC5)c([N+](=O)[O-])c4)c(Oc4cnc5[nH]ccc5c4)c3)CC2)=C(c2ccc(Cl)cc2)C1"
+VEN_C34_CRBN = f"CC1(C)CCC(CN2CCN(c3ccc(C(=O)NS(=O)(=O)c4ccc(NC[C@@H]5C[C@@H](C{PEG2_CRBN})OCC5)c([N+](=O)[O-])c4)c(Oc4cnc5[nH]ccc5c4)c3)CC2)=C(c2ccc(Cl)cc2)C1"
 
-# Series 3: Sonrotoclax wide-portal P2-groove vector (8HOG/8HOH/8HOI 98I CCA pyrrolidine C4: 34.0-38.5 A2 / 85-96%, 5.38-5.45 A clr, 28.6-29.8 A to K17; exact trans-(2S,4R)-4-oxypyrrolidine -> 0 hemiaminal)
-SONRO_CCA_VHL  = f"CC(C)c1ccccc1[C@@H]1C[C@@H](OC{VHL_AMIDE})CN1C1CC2(CCN(c3ccc(C(=O)NS(=O)(=O)c4ccc(NCC5CCC(C)(O)CC5)c([N+](=O)[O-])c4)c(Oc4cnc5[nH]ccc5c4)c3)CC2)C1"
-SONRO_CCA_CRBN = f"CC(C)c1ccccc1[C@@H]1C[C@@H](OCC(=O){CRBN_PIP})CN1C1CC2(CCN(c3ccc(C(=O)NS(=O)(=O)c4ccc(NCC5CCC(C)(O)CC5)c([N+](=O)[O-])c4)c(Oc4cnc5[nH]ccc5c4)c3)CC2)C1"
+# Series 2: Sonrotoclax K17-proximal P4-tail portal (8HOG OBP 60.9% / 4.35 A clr; 8HOH G101V 39.7% / 3.89 A clr;
+#           17.3-18.0 A to K17; explicit trans-(1r,4r) 1,4-cyclohexane ether assembled via early-stage protected
+#           trans-4-(aminomethyl)-1-methylcyclohexan-1-ol intermediate rather than late-stage tertiary-OH alkylation)
+SONRO_OBP_VHL  = f"CC(C)c1ccccc1[C@@H]1CCCN1C1CC2(CCN(c3ccc(C(=O)NS(=O)(=O)c4ccc(NC[C@H]5CC[C@](C)(OC{PEG2_VHL})CC5)c([N+](=O)[O-])c4)c(Oc4cnc5[nH]ccc5c4)c3)CC2)C1"
+SONRO_OBP_CRBN = f"CC(C)c1ccccc1[C@@H]1CCCN1C1CC2(CCN(c3ccc(C(=O)NS(=O)(=O)c4ccc(NC[C@H]5CC[C@](C)(OC{PEG2_CRBN})CC5)c([N+](=O)[O-])c4)c(Oc4cnc5[nH]ccc5c4)c3)CC2)C1"
+
+# Series 3: Sonrotoclax wide-portal P2-groove vector (8HOG/8HOH/8HOI CCA pyrrolidine C4: 34.0-38.5 A2 / 84.9-96.2%,
+#           5.38-5.45 A wide clearance even in G101V/D103Y, 28.6-29.8 A to K17 matching 8FY1; exact trans-(2S,4R)-4-oxypyrrolidine
+#           + explicit trans-(1r,4r) cyclohexane + 9-atom PEG2-acetyl matching 8FY1/753b 39 vs 41 bond reach)
+SONRO_CCA_VHL  = f"CC(C)c1ccccc1[C@@H]1C[C@@H](OC{PEG2_VHL})CN1C1CC2(CCN(c3ccc(C(=O)NS(=O)(=O)c4ccc(NC[C@H]5CC[C@](C)(O)CC5)c([N+](=O)[O-])c4)c(Oc4cnc5[nH]ccc5c4)c3)CC2)C1"
+SONRO_CCA_CRBN = f"CC(C)c1ccccc1[C@@H]1C[C@@H](OC{PEG2_CRBN})CN1C1CC2(CCN(c3ccc(C(=O)NS(=O)(=O)c4ccc(NC[C@H]5CC[C@](C)(O)CC5)c([N+](=O)[O-])c4)c(Oc4cnc5[nH]ccc5c4)c3)CC2)C1"
 
 CANDIDATES = [
-    ("Venetoclax (Ref, 6O0K)",    VENETOCLAX_SMI,  "Ref Clinical (FDA CLL/AML)",   "Venetoclax (LBM)",  "None",
+    ("Venetoclax (Ref, 6O0K)",    VENETOCLAX_SMI,  "Ref Clinical (FDA CLL/AML)",       "Venetoclax (LBM)",  "None",
      None, None, None,
-     "FDA-approved BCL2-selective SOC (Asp103 2.77A); loses G101V affinity via Glu152 flip (3.35A); C34 90.2% SASA"),
-    ("Sonrotoclax (Ref, 8HOG)",   SONROTOCLAX_SMI, "Ref Clinical (Ph3 G101V/D103Y)","Sonrotoclax (98I)", "None",
+     "FDA-approved BCL-2-selective SOC (Asp103 2.77 A); loses G101V affinity via Glu152 flip (3.35 A); C34/C35 90.2% SASA"),
+    ("Sonrotoclax (Ref, 8HOG)",   SONROTOCLAX_SMI, "Ref Clinical (FDA 2026 MCL/G101V)","Sonrotoclax (98I)", "None",
      None, None, None,
-     "Next-gen BCL2-selective inhibitor (Glu152 5.71-5.84A clearance in WT/G101V); dual OBP (17.3A->K17) & CCA (90-96%) portals"),
-    ("S-10r (Ref, 8HTS 1.25A)",   S10R_SMI,        "Ref Preclinical (1.25A)",      "S-10r (N2L)",       "None",
+     "FDA May 2026 BEQALZI (R/R MCL); explicit trans-(1r,4r) cyclohexane; Glu152 5.62-5.84 A clearance; OBP & CCA portals"),
+    ("S-10r (Ref, 8HTS 1.25 Å)",  S10R_SMI,        "Ref Preclinical (1.25 Å)",         "S-10r (N2L)",       "None",
      None, None, None,
-     "Highest-resolution 2024 BCL2 crystal (1.25A); Asp103 2.84A, Glu152 5.68A; unobstructed C36 portal (83.9%, 5.48A clr)"),
-    ("Navitoclax (Ref, 4LVT)",    NAVITOCLAX_SMI,  "Ref Clinical (Dual BCL-xL)",   "Navitoclax (1XJ)",  "None",
+     "Preclinical 1.25 A BCL-2 crystal reference (PMID 38695063); Asp103 2.84 A, Glu152 5.68 A; C36 portal (83.9%, 5.48 A clr)"),
+    ("Navitoclax (Ref, 4LVT)",    NAVITOCLAX_SMI,  "Ref Clinical (Dual BCL-xL)",       "Navitoclax (1XJ)",  "None",
      None, None, None,
-     "Dual BCL2/BCL-xL negative control (no Asp103 azaindole); severe clinical & FAERS thrombocytopenia (15.05%)"),
+     "Dual BCL-2/BCL-xL negative control (no Asp103 azaindole); AbbVie discontinued; severe thrombocytopenia (15.05% FAERS)"),
     ("BCL2-PROTAC-1 (Ven-C34-VHL)",   VEN_C34_VHL,
-     "Series 1 (WT P4-Tail)", "Venetoclax (6O0K C34)", "VHL (VH032)",
+     "Series 1 (WT P4-Tail PEG2)", "Venetoclax (6O0K C34)", "VHL (VH032)",
      "6O0K", "LBM", "C34",
-     "Double-locked platelet-sparing WT design (Asp103 warhead + platelet-deficient VHL); C-linked (2R,4S)-THP; 21.7A to K17"),
+     "Double-locked WT VHL blueprint (Asp103 + VHL); trans-(2S,4S) C-linked PEG2-acetyl THP (8-atom spacer); 21.7 A to K17"),
     ("BCL2-PROTAC-2 (Ven-C34-CRBN)",  VEN_C34_CRBN,
-     "Series 1 (WT P4-Tail)", "Venetoclax (6O0K C34)", "CRBN (Lenalidomide C5)",
+     "Series 1 (WT P4-Tail PEG2)", "Venetoclax (6O0K C34)", "CRBN (Lenalidomide C5)",
      "6O0K", "LBM", "C34",
-     "Lowest-MW WT BCL2-selective CRBN degrader (1,236.9 Da); IMiD IKZF1/3 synergy for t(11;14) MM/DLBCL; C-linked THP"),
+     "Lowest-MW/cLogP WT BCL-2-selective CRBN blueprint (PEG2-acetyl); trans-(2S,4S) C-linked THP; IMiD synergy hypothesis"),
     ("BCL2-PROTAC-3 (Sonro-OBP-VHL)", SONRO_OBP_VHL,
-     "Series 2 (Lead Pan-Mutant K17)", "Sonrotoclax (8HOG OBP)", "VHL (VH032)",
+     "Series 2 (K17-Proximal PEG2)", "Sonrotoclax (8HOG OBP)", "VHL (VH032)",
      "8HOG", "98I", "OBP",
-     "LEAD double-locked G101V/D103Y-active VHL PROTAC; shortest 17.3A reach to sole exposed K17; O-alkylated native -OH"),
+     "K17-proximal G101V-clearing VHL blueprint (17.3-18.0 A to K17); trans-(1r,4r) PEG2-ether via protected intermediate"),
     ("BCL2-PROTAC-4 (Sonro-OBP-CRBN)", SONRO_OBP_CRBN,
-     "Series 2 (Pan-Mutant K17)", "Sonrotoclax (8HOG OBP)", "CRBN (Lenalidomide C5)",
+     "Series 2 (K17-Proximal PEG2)", "Sonrotoclax (8HOG OBP)", "CRBN (Lenalidomide C5)",
      "8HOG", "98I", "OBP",
-     "Pan-mutant G101V/D103Y K17-proximal CRBN degrader (17.3A to K17); IMiD synergy; zero new ring stereocenters"),
+     "K17-proximal G101V-clearing CRBN blueprint; trans-(1r,4r) PEG2-ether via protected intermediate; lower cLogP vs VHL"),
     ("BCL2-PROTAC-5 (Sonro-CCA-VHL)", SONRO_CCA_VHL,
-     "Series 3 (Pan-Mutant P2-Portal)", "Sonrotoclax (8HOH CCA)", "VHL (VH032)",
+     "Series 3 (Lead Wide-Portal PEG2)", "Sonrotoclax (8HOH CCA)", "VHL (VH032)",
      "8HOH", "98I", "CCA",
-     "Widest unobstructed G101V/D103Y P2 portal (CCA 90-96% SASA, 5.44A clr, 28.6A to K17 matching 8FY1); trans-(2S,4R)-4-oxy"),
+     "LEAD wide-portal G101V/D103Y VHL blueprint: CCA 84.9-96.2% SASA, 5.44 A clr, 38-bond PEG2 matching 8FY1/753b reach"),
     ("BCL2-PROTAC-6 (Sonro-CCA-CRBN)", SONRO_CCA_CRBN,
-     "Series 3 (Pan-Mutant P2-Portal)", "Sonrotoclax (8HOH CCA)", "CRBN (Lenalidomide C5)",
+     "Series 3 (Wide-Portal PEG2)", "Sonrotoclax (8HOH CCA)", "CRBN (Lenalidomide C5)",
      "8HOH", "98I", "CCA",
-     "Orthogonal wide-portal pan-mutant CRBN benchmark (CCA 5.44A clr); exact trans-(2S,4R)-4-oxypyrrolidine ether"),
+     "Orthogonal wide-portal CRBN blueprint (CCA 5.44 A clr, PEG2-acetyl); trans-(2S,4R)-4-oxypyrrolidine & trans-(1r,4r) cyHex"),
 ]
 
 # Rule-based SMARTS checks
 BASIC_AMINE_SMARTS = Chem.MolFromSmarts("[NX3;H2,H1,H0;!$(NC=O);!$(NS=O);!$(N[a]);!$(N=*);!$(N#*)]")
 VHL_VH032_SMARTS = Chem.MolFromSmarts("O=C(N[C;H1](C(C)(C)C)C(=O)N1C[C;H1](O)C[C;H1]1C(=O)NCc2ccc(-c3scnc3C)cc2)")
-THP_C34_SMARTS = Chem.MolFromSmarts("[C;R]1(CNc2ccc(S(=O)(=O)N)cc2[N+](=O)[O-])C[C;R](CC(=O))OCC1")
-SONRO_PYRR_SMARTS = Chem.MolFromSmarts("CC(C)c1ccccc1[C;R]2C[C;R](OCC(=O))CN2")
+CRBN_LEN_SMARTS = Chem.MolFromSmarts("O=C1[NH]C(=O)CC[C;H1]1N2Cc3cc(N4CCN(C(=O))CC4)ccc3C2=O")
+THP_C34_SMARTS = Chem.MolFromSmarts("[C;R]1(CNc2ccc(S(=O)(=O)N)cc2[N+](=O)[O-])C[C;R](CCOCCOCC(=O))OCC1")
+SONRO_PYRR_SMARTS = Chem.MolFromSmarts("CC(C)c1ccccc1[C;R]2C[C;R](OCCOCCOCC(=O))CN2")
 SONRO_PYRR_UNSUB_SMARTS = Chem.MolFromSmarts("CC(C)c1ccccc1[C;R]2CCCN2")
+CYHEX_TRANS_OH_SMARTS = Chem.MolFromSmarts("NC[C@H]1CC[C@](C)(O)CC1")
+CYHEX_TRANS_OR_SMARTS = Chem.MolFromSmarts("NC[C@H]1CC[C@](C)(OCCOCCOCC(=O))CC1")
 
 # Chemical stability / labile-bond guard SMARTS (MUST be zero matches in every candidate!)
 LABILE_SMARTS = {
@@ -168,7 +206,7 @@ LABILE_SMARTS = {
 
 
 def build_exact_ccd_mol(ccd: str) -> Chem.Mol:
-    """Build RDKit molecule from embedded RCSB CCD atoms + exact bond orders and self-verify isomorphism with useChirality=False/True."""
+    """Build RDKit molecule from embedded RCSB CCD atoms + exact bond orders and self-verify isomorphism."""
     spec = CCD_HEAVY_GRAPHS[ccd]
     rw = Chem.RWMol()
     for anm, el in spec["atoms"]:
@@ -178,7 +216,6 @@ def build_exact_ccd_mol(ccd: str) -> Chem.Mol:
     bmap = {"SING": Chem.BondType.SINGLE, "DOUB": Chem.BondType.DOUBLE, "TRIP": Chem.BondType.TRIPLE}
     for i, j, bo in spec["bonds"]:
         rw.AddBond(i, j, bmap[bo])
-    # Fix formal charges on nitro group N(=O)O -> [N+](=O)[O-] so RDKit sanitization preserves exact bond orders
     for a in rw.GetAtoms():
         if a.GetSymbol() == "N" and a.GetDegree() == 3:
             o_sing = [nb for nb in a.GetNeighbors() if nb.GetSymbol() == "O" and rw.GetBondBetweenAtoms(a.GetIdx(), nb.GetIdx()).GetBondType() == Chem.BondType.SINGLE and nb.GetDegree() == 1]
@@ -195,13 +232,11 @@ def build_exact_ccd_mol(ccd: str) -> Chem.Mol:
     assert ref_mol.HasSubstructMatch(g) and g.HasSubstructMatch(ref_mol), (
         f"Embedded bond-order-strict CCD graph for {ccd} failed isomorphism self-check against official CCD SMILES"
     )
-    # Map verified CCD atom names onto the stereochemically exact ref_mol (preserving exact bond orders & native CIP chirality)
     match = ref_mol.GetSubstructMatch(g)
     assert len(match) == g.GetNumHeavyAtoms()
     for g_i, ref_i in enumerate(match):
         ref_mol.GetAtomWithIdx(ref_i).SetProp("ccd_name", g.GetAtomWithIdx(g_i).GetProp("ccd_name"))
     Chem.AssignStereochemistry(ref_mol, cleanIt=True, force=True)
-    # Self-verify useChirality=True match against a fresh parse of ref_smiles
     fresh = Chem.MolFromSmiles(spec["ref_smiles"])
     assert fresh.HasSubstructMatch(ref_mol, useChirality=True), f"Chiral CCD template for {ccd} failed useChirality=True check"
     return ref_mol
@@ -214,11 +249,13 @@ def assert_no_labile_bonds(name: str, mol: Chem.Mol):
 
 
 def verify_protac_exit_atom_strict(mol: Chem.Mol, pid: str, ccd: str, expected_exit: str) -> str:
-    """Bond-order-strict AND chirality-strict (useChirality=True) regioisomer exit-atom verification."""
+    """Bond-order-strict AND chirality-strict (useChirality=True, uniquify=False) regioisomer exit-atom verification.
+
+    Using uniquify=False enumerates ALL symmetry-equivalent automorphic embeddings (e.g., enantiotopic THP C34/C35
+    in achiral venetoclax LBM), eliminating SMILES-ordering dependence while strictly rejecting wrong regioisomers.
+    """
     ref_g = build_exact_ccd_mol(ccd)
-    # Note: for LBM C34 and 98I CCA, attaching a substituent to a prochiral CH2 creates a stereocenter on the exit atom,
-    # while native warhead stereocenters (98I pyrrolidine C2 = S) MUST remain strictly matched with useChirality=True!
-    matches = mol.GetSubstructMatches(ref_g, useChirality=True)
+    matches = mol.GetSubstructMatches(ref_g, useChirality=True, uniquify=False)
     if not matches:
         raise AssertionError(
             f"Bond-order/chirality-strict CCD warhead {pid}/{ccd} NOT embedded in PROTAC (useChirality=True failed)"
@@ -232,7 +269,6 @@ def verify_protac_exit_atom_strict(mol: Chem.Mol, pid: str, ccd: str, expected_e
                 if nb.GetIdx() not in mset:
                     attached.add(ref_g.GetAtomWithIdx(ref_i).GetProp("ccd_name"))
         valid_exits.append(attached)
-    # Pick minimum-attachment embedding (uniquely identifies exit atom; handles symmetric ring automorphisms)
     min_len = min(len(s) for s in valid_exits)
     min_sets = [s for s in valid_exits if len(s) == min_len]
     if {expected_exit} not in min_sets:
@@ -243,39 +279,49 @@ def verify_protac_exit_atom_strict(mol: Chem.Mol, pid: str, ccd: str, expected_e
 
 
 def assert_stereochemistry(name: str, mol: Chem.Mol):
-    """Explicit RDKit CIP stereochemistry assertions across clinical references and all 6 PROTACs."""
+    """Modern CIP stereochemical assertions (useLegacyImplementation=False) across clinical refs and all 6 PROTACs,
+    including explicit trans-(1r,4r) 1,4-cyclohexane geometry and intact VH032 / CRBN glutarimide imide motifs."""
     Chem.AssignStereochemistry(mol, cleanIt=True, force=True)
-    centers = Chem.FindMolChiralCenters(mol, includeUnassigned=True)
+    centers = Chem.FindMolChiralCenters(mol, includeUnassigned=True, useLegacyImplementation=False)
     cips = [c for _, c in centers]
 
     if name.startswith("Venetoclax"):
         assert cips == [], f"Expected achiral Venetoclax, got {centers}"
     elif name.startswith("Sonrotoclax"):
-        assert cips == ["S"], f"Expected Sonrotoclax (S), got {centers}"
+        assert "?" not in cips, f"Unspecified stereocenter in Sonrotoclax (modern CIP): {centers}"
+        assert mol.HasSubstructMatch(CYHEX_TRANS_OH_SMARTS, useChirality=True), "Sonrotoclax trans-(1r,4r) 1,4-cyclohexane missing!"
+        assert len(cips) == 3 and cips[0] == "S", f"Expected (2S)-pyrrolidine + trans-(1r,4r) cyclohexane in Sonrotoclax, got {centers}"
     elif name.startswith("S-10r"):
         assert cips == ["S"], f"Expected S-10r (S), got {centers}"
     elif name.startswith("Navitoclax"):
         assert cips == ["R"], f"Expected Navitoclax (R), got {centers}"
     elif "Ven-C34-" in name:
         m_thp = mol.GetSubstructMatch(THP_C34_SMARTS)
-        assert m_thp, f"C34-substituted THP motif missing in {name}"
+        assert m_thp, f"C34-substituted PEG2-THP motif missing in {name}"
         c4_cip = mol.GetAtomWithIdx(m_thp[0]).GetProp("_CIPCode")
         c2_cip = mol.GetAtomWithIdx(m_thp[17]).GetProp("_CIPCode")
-        assert (c2_cip, c4_cip) == ("R", "S"), f"Expected (2R,4S)-THP in {name}, got (2{c2_cip},4{c4_cip})"
+        assert (c2_cip, c4_cip) == ("S", "S"), f"Expected trans-(2S,4S)-THP in {name}, got (2{c2_cip},4{c4_cip})"
     elif "Sonro-OBP-" in name:
         m_pyrr = mol.GetSubstructMatch(SONRO_PYRR_UNSUB_SMARTS)
         assert m_pyrr, f"Sonrotoclax pyrrolidine missing in {name}"
         c2_cip = mol.GetAtomWithIdx(m_pyrr[9]).GetProp("_CIPCode")
         assert c2_cip == "S", f"Expected native (2S)-pyrrolidine in {name}, got {c2_cip}"
+        assert mol.HasSubstructMatch(CYHEX_TRANS_OR_SMARTS, useChirality=True), (
+            f"Explicit trans-(1r,4r) 1,4-cyclohexane PEG2-ether missing in {name}"
+        )
     elif "Sonro-CCA-" in name:
         m_pyrr = mol.GetSubstructMatch(SONRO_PYRR_SMARTS)
-        assert m_pyrr, f"CCA-substituted pyrrolidine motif missing in {name}"
+        assert m_pyrr, f"CCA-substituted PEG2-oxypyrrolidine motif missing in {name}"
         c2_cip = mol.GetAtomWithIdx(m_pyrr[9]).GetProp("_CIPCode")
         c4_cip = mol.GetAtomWithIdx(m_pyrr[11]).GetProp("_CIPCode")
         assert (c2_cip, c4_cip) == ("S", "R"), f"Expected trans-(2S,4R)-4-oxypyrrolidine in {name}, got (2{c2_cip},4{c4_cip})"
+        assert mol.HasSubstructMatch(CYHEX_TRANS_OH_SMARTS, useChirality=True), (
+            f"Explicit trans-(1r,4r) 1,4-cyclohexane missing in {name}"
+        )
 
     if "CRBN" in name:
-        assert cips.count("?") == 1, f"Expected exactly 1 racemic glutarimide stereocenter in {name}, got {centers}"
+        assert mol.HasSubstructMatch(CRBN_LEN_SMARTS), f"Intact lenalidomide glutarimide imide C(=O)NHC(=O) + C5-piperazine missing in {name}"
+        assert cips.count("?") == 1, f"Expected ONLY the 1 racemic glutarimide stereocenter unassigned in {name}, got {centers}"
     elif "VHL" in name:
         assert "?" not in cips, f"Unexpected unassigned stereocenter in VHL PROTAC {name}: {centers}"
         vhl_match = mol.GetSubstructMatch(VHL_VH032_SMARTS)
@@ -289,7 +335,8 @@ def assert_stereochemistry(name: str, mol: Chem.Mol):
 
 
 def run_negative_control_unit_tests():
-    """Four automated negative-control unit tests: inverted VHL, wrong exit atom, wrong bond order, and labile acetal MUST raise AssertionError."""
+    """Six automated negative-control unit tests: inverted VHL, wrong exit atom, wrong bond order,
+    labile THP acetal, glutarimide imide-to-carbon substitution, and unspecified 1,4-cyclohexane MUST raise AssertionError."""
     # 1. Inverted VHL C4-OH -> (S,S,S) diastereomer
     inv_vhl = VHL_AMIDE.replace("[C@H](O)", "[C@@H](O)", 1)
     bad_vhl_mol = Chem.MolFromSmiles(SONRO_OBP_VHL.replace(VHL_AMIDE, inv_vhl))
@@ -300,8 +347,8 @@ def run_negative_control_unit_tests():
     except AssertionError as exc:
         assert "expected (S,R,S), got (S,S,S)" in str(exc)
 
-    # 2. Wrong exit atom: attach on LBM C33 (THP C3) instead of C34 (THP C2)
-    wrong_exit_smi = f"CC1(C)CCC(CN2CCN(c3ccc(C(=O)NS(=O)(=O)c4ccc(NC[C@@H]5[C@H](CC{VHL_AMIDE})COCC5)c([N+](=O)[O-])c4)c(Oc4cnc5[nH]ccc5c4)c3)CC2)=C(c2ccc(Cl)cc2)C1"
+    # 2. Wrong exit atom: attach on LBM C33 (THP C3) instead of C34/C35 (THP C2/C6)
+    wrong_exit_smi = f"CC1(C)CCC(CN2CCN(c3ccc(C(=O)NS(=O)(=O)c4ccc(NC[C@@H]5[C@H](C{PEG2_VHL})COCC5)c([N+](=O)[O-])c4)c(Oc4cnc5[nH]ccc5c4)c3)CC2)=C(c2ccc(Cl)cc2)C1"
     wrong_exit_mol = Chem.MolFromSmiles(wrong_exit_smi)
     assert wrong_exit_mol is not None
     try:
@@ -321,7 +368,7 @@ def run_negative_control_unit_tests():
         assert "NOT embedded" in str(exc)
 
     # 4. Labile acetal/hemiaminal guard: attach -O- directly onto THP C2 (LBM C34) creating an acetal
-    acetal_smi = f"CC1(C)CCC(CN2CCN(c3ccc(C(=O)NS(=O)(=O)c4ccc(NC[C@@H]5C[C@H](OC{VHL_AMIDE})OCC5)c([N+](=O)[O-])c4)c(Oc4cnc5[nH]ccc5c4)c3)CC2)=C(c2ccc(Cl)cc2)C1"
+    acetal_smi = f"CC1(C)CCC(CN2CCN(c3ccc(C(=O)NS(=O)(=O)c4ccc(NC[C@@H]5C[C@@H](OC{PEG2_VHL})OCC5)c([N+](=O)[O-])c4)c(Oc4cnc5[nH]ccc5c4)c3)CC2)=C(c2ccc(Cl)cc2)C1"
     acetal_mol = Chem.MolFromSmiles(acetal_smi)
     assert acetal_mol is not None
     try:
@@ -330,16 +377,38 @@ def run_negative_control_unit_tests():
     except AssertionError as exc:
         assert "acetal_or_ketal" in str(exc)
 
-    print("[PASS] All 4 negative-control assertions verified (inverted VHL, wrong exit C33, wrong bond order, labile THP acetal -> AssertionError).")
+    # 5. Glutarimide imide NH -> CH2 carbon substitution in CRBN recruiter MUST fail CRBN_LEN_SMARTS
+    bad_crbn_smi = VEN_C34_CRBN.replace("NC7=O", "CC7=O")
+    bad_crbn_mol = Chem.MolFromSmiles(bad_crbn_smi)
+    assert bad_crbn_mol is not None
+    try:
+        assert_stereochemistry("NegTest-BrokenGlutarimide (Ven-C34-CRBN)", bad_crbn_mol)
+        raise RuntimeError("Negative test 5 FAILED: carbon-substituted glutarimide was NOT rejected!")
+    except AssertionError as exc:
+        assert "glutarimide" in str(exc).lower()
+
+    # 6. Unspecified 1,4-cyclohexane stereocenters in sonrotoclax MUST fail modern CIP check
+    flat_cyhex_smi = SONROTOCLAX_SMI.replace("NC[C@H]5CC[C@](C)(O)CC5", "NCC5CCC(C)(O)CC5")
+    flat_cyhex_mol = Chem.MolFromSmiles(flat_cyhex_smi)
+    assert flat_cyhex_mol is not None
+    try:
+        assert_stereochemistry("Sonrotoclax (NegTest-FlatCyHex)", flat_cyhex_mol)
+        raise RuntimeError("Negative test 6 FAILED: unspecified 1,4-cyclohexane stereocenters were NOT rejected!")
+    except AssertionError as exc:
+        assert "Unspecified stereocenter" in str(exc)
+
+    print("[PASS] All 6 negative-control assertions verified (inverted VHL, wrong exit C33, wrong bond order, labile THP acetal, broken glutarimide, flat 1,4-cyclohexane -> AssertionError).")
 
 
 def platelet_sparing_tier(name: str, series: str, e3: str) -> str:
     if "Navitoclax" in name:
         return "Dual BCL2/BCL-xL (Platelet-Toxic Ref)"
+    if "Preclinical" in series:
+        return "BCL2-Selective Preclinical Ref (Asp103)"
     if "Ref" in series:
         return "BCL2-Selective Clinical Ref (Asp103)"
     if "VHL" in e3 and "Lead" in series:
-        return "Lead Double-Locked Pan-Mutant (Asp103+VHL)"
+        return "Lead Double-Locked Wide-Portal (Asp103+VHL)"
     if "VHL" in e3:
         return "Double-Locked Platelet-Sparing (Asp103+VHL)"
     return "Warhead-Selective IMiD Synergy (Asp103+CRBN)"
@@ -405,31 +474,49 @@ def render_mol_grid_unicode(
     return grid
 
 
-def normalize_2d_coords(mol: Chem.Mol, target_bond_len: float = 1.5):
+def normalize_2d_coords(mol: Chem.Mol, target_bond_len: float = 1.5, tile_aspect: float = 3.0):
+    """Generate clean 2D coordinates and rotate continuously (0-180 deg, 1 deg steps) to maximize
+    rendered scale inside a wide horizontal tile (preventing diagonal/L-shaped 2D scale shrinkage)."""
     try:
         rdCoordGen.AddCoords(mol)
     except Exception:
         rdDepictor.Compute2DCoords(mol)
     conf = mol.GetConformer()
-    # Orient molecule along its horizontal principal axis so wide tiles maximize chemical legibility
-    xs = [conf.GetAtomPosition(i).x for i in range(mol.GetNumAtoms())]
-    ys = [conf.GetAtomPosition(i).y for i in range(mol.GetNumAtoms())]
-    if xs and (max(ys) - min(ys)) > (max(xs) - min(xs)):
-        for i in range(mol.GetNumAtoms()):
-            p = conf.GetAtomPosition(i)
-            conf.SetAtomPosition(i, (-p.y, p.x, 0.0))
+    n_at = mol.GetNumAtoms()
+    if n_at == 0:
+        return
+    # Normalize mean bond length first
     blens = []
     for b in mol.GetBonds():
         p1 = conf.GetAtomPosition(b.GetBeginAtomIdx())
         p2 = conf.GetAtomPosition(b.GetEndAtomIdx())
         blens.append((p1 - p2).Length())
-    if blens:
-        avg_len = sum(blens) / len(blens)
-        if avg_len > 1e-4:
-            scale = target_bond_len / avg_len
-            for i in range(mol.GetNumAtoms()):
-                p = conf.GetAtomPosition(i)
-                conf.SetAtomPosition(i, (p.x * scale, p.y * scale, 0.0))
+    scale = (target_bond_len / (sum(blens) / len(blens))) if blens and (sum(blens) / len(blens)) > 1e-4 else 1.0
+    pts = [(conf.GetAtomPosition(i).x * scale, conf.GetAtomPosition(i).y * scale) for i in range(n_at)]
+
+    # Continuous 1-degree rotation search maximizing rendered uniform scale = min(tile_aspect/dx, 1.0/dy)
+    best_deg = 0
+    best_score = -1.0
+    for deg in range(180):
+        rad = math.radians(deg)
+        c, s = math.cos(rad), math.sin(rad)
+        rxs = [x * c - y * s for x, y in pts]
+        rys = [x * s + y * c for x, y in pts]
+        dx = max(rxs) - min(rxs) + 1.2
+        dy = max(rys) - min(rys) + 1.2
+        fit_scale = min(tile_aspect / dx, 1.0 / dy)
+        if fit_scale > best_score:
+            best_score = fit_scale
+            best_deg = deg
+
+    rad = math.radians(best_deg)
+    c, s = math.cos(rad), math.sin(rad)
+    rxs = [x * c - y * s for x, y in pts]
+    rys = [x * s + y * c for x, y in pts]
+    cx = 0.5 * (max(rxs) + min(rxs))
+    cy = 0.5 * (max(rys) + min(rys))
+    for i in range(n_at):
+        conf.SetAtomPosition(i, (rxs[i] - cx, rys[i] - cy, 0.0))
 
 
 def main():
@@ -446,38 +533,53 @@ def main():
         print("[INFO] Standalone mode: bcl2_pdb_sasa_summary.csv not in script directory; embedded CCD verification active.")
 
     rows, mols, legends = [], [], []
-    print(f"\n{'Candidate':31s} | {'Exit':4s} | {'Formula':22s} | {'MW':7s} | {'cLogP':5s} | {'TPSA':6s} | {'HBD':3s} | {'HBA':3s} | {'Rot':3s} | {'BasN':4s} | {'Fsp3':4s} | {'Tier'}")
-    print("-" * 158)
+    print(f"\n{'Candidate':31s} | {'Exit':4s} | {'Formula':22s} | {'MW':8s} | {'cLogP':5s} | {'TPSA':6s} | {'HBD':3s} | {'HBA':3s} | {'Rot':3s} | {'BasN':4s} | {'Fsp3':4s} | {'Tier'}")
+    print("-" * 160)
 
+    rng = random.Random(13)
     for name, smi, series, warhead, e3, ref_pdb, ref_ccd, expected_exit, note in CANDIDATES:
         mol = Chem.MolFromSmiles(smi)
         assert mol is not None, f"Invalid SMILES for {name}"
         can_smi = Chem.MolToSmiles(mol, isomericSmiles=True)
+        mol_can = Chem.MolFromSmiles(can_smi)
+        assert mol_can is not None, f"Canonical SMILES failed re-parse for {name}"
 
-        # Strict assertions
-        assert_no_labile_bonds(name, mol)
-        assert_stereochemistry(name, mol)
+        # Independent reference InChIKey verification
+        ik = inchi.MolToInchiKey(mol_can)
+        if name in EXPECTED_REF_INCHIKEYS:
+            assert ik == EXPECTED_REF_INCHIKEYS[name], f"InChIKey mismatch for {name}: got {ik}, expected {EXPECTED_REF_INCHIKEYS[name]}"
+
+        # Strict assertions on BOTH original and canonical SMILES!
+        for m_chk in (mol, mol_can):
+            assert_no_labile_bonds(name, m_chk)
+            assert_stereochemistry(name, m_chk)
 
         exit_verified = "n/a"
         if ref_pdb and ref_ccd and expected_exit:
             exit_verified = verify_protac_exit_atom_strict(mol, ref_pdb, ref_ccd, expected_exit)
-            # Confirm top-portal candidates match bcl2_pdb_sasa_summary.csv directly when present
+            # Round-trip canonical SMILES + 40 randomized equivalent SMILES (seed 13) automorphism stress test!
+            verify_protac_exit_atom_strict(mol_can, ref_pdb, ref_ccd, expected_exit)
+            for _ in range(40):
+                rand_smi = Chem.MolToSmiles(mol_can, doRandom=True, isomericSmiles=True)
+                rmol = Chem.MolFromSmiles(rand_smi)
+                assert rmol is not None
+                verify_protac_exit_atom_strict(rmol, ref_pdb, ref_ccd, expected_exit)
             if sasa_map and expected_exit in ("C34", "CCA"):
                 csv_exit, _ = sasa_map[(ref_pdb, ref_ccd)]
                 assert csv_exit == expected_exit, f"CSV exit mismatch for {ref_pdb}/{ref_ccd}: {csv_exit} != {expected_exit}"
 
-        mw = round(Descriptors.MolWt(mol), 2)
-        clogp = round(Crippen.MolLogP(mol), 2)
-        tpsa = round(rdMolDescriptors.CalcTPSA(mol), 1)
-        hbd = int(rdMolDescriptors.CalcNumHBD(mol))
-        hba = int(rdMolDescriptors.CalcNumHBA(mol))
-        rot = int(rdMolDescriptors.CalcNumRotatableBonds(mol))
-        bas_n = len(mol.GetSubstructMatches(BASIC_AMINE_SMARTS))
-        fsp3 = round(rdMolDescriptors.CalcFractionCSP3(mol), 2)
-        formula = rdMolDescriptors.CalcMolFormula(mol)
+        mw = round(Descriptors.MolWt(mol_can), 2)
+        clogp = round(Crippen.MolLogP(mol_can), 2)
+        tpsa = round(rdMolDescriptors.CalcTPSA(mol_can), 1)
+        hbd = int(rdMolDescriptors.CalcNumHBD(mol_can))
+        hba = int(rdMolDescriptors.CalcNumHBA(mol_can))
+        rot = int(rdMolDescriptors.CalcNumRotatableBonds(mol_can))
+        bas_n = len(mol_can.GetSubstructMatches(BASIC_AMINE_SMARTS))
+        fsp3 = round(rdMolDescriptors.CalcFractionCSP3(mol_can), 2)
+        formula = rdMolDescriptors.CalcMolFormula(mol_can)
         tier = platelet_sparing_tier(name, series, e3)
 
-        print(f"{name:31s} | {exit_verified:4s} | {formula:22s} | {mw:7.2f} | {clogp:5.2f} | {tpsa:6.1f} | {hbd:3d} | {hba:3d} | {rot:3d} | {bas_n:4d} | {fsp3:4.2f} | {tier}")
+        print(f"{name:31s} | {exit_verified:4s} | {formula:22s} | {mw:8.2f} | {clogp:5.2f} | {tpsa:6.1f} | {hbd:3d} | {hba:3d} | {rot:3d} | {bas_n:4d} | {fsp3:4.2f} | {tier}")
 
         rows.append({
             "candidate": name,
@@ -488,6 +590,7 @@ def main():
             "ref_ccd": ref_ccd or "",
             "exit_atom_verified": exit_verified,
             "formula": formula,
+            "inchikey": ik,
             "mw_da": mw,
             "clogp": clogp,
             "tpsa_a2": tpsa,
@@ -502,10 +605,13 @@ def main():
         })
 
         m2d = Chem.MolFromSmiles(can_smi)
-        normalize_2d_coords(m2d, target_bond_len=1.5)
+        normalize_2d_coords(m2d, target_bond_len=1.5, tile_aspect=1040.0 / 345.0)
         mols.append(m2d)
-        short_lbl = f"{name}\nMW {mw:.2f} Da | cLogP {clogp:.2f} | TPSA {tpsa:.1f} \u00c5\u00b2 | HBD {hbd} | BasN {bas_n}"
+        short_lbl = f"{name}\nMW {mw:,.2f} Da | cLogP {clogp:.2f} | TPSA {tpsa:.1f} \u00c5\u00b2 | HBD {hbd} | BasN {bas_n}"
         legends.append(short_lbl)
+
+    print("[PASS] Canonical + 40 randomized SMILES (seed 13) round-trip exit-atom verification passed 246/246 across all 6 PROTACs.")
+    print("[PASS] All 4 clinical/crystal reference InChIKeys matched RCSB CCD / FDA BEQALZI SPL verbatim.")
 
     out_csv = BASE_DIR / "bcl2_protac_candidates.csv"
     with open(out_csv, "w", newline="", encoding="utf-8") as f:
@@ -514,18 +620,18 @@ def main():
         w.writerows(rows)
     print(f"\nWrote {len(rows)} validated candidates to {out_csv.name}")
 
-    # Render crisp two-panel 300-DPI 2D structure figure with PIL Unicode legends (Å², Å)
+    # Render crisp two-panel 300-DPI 2D structure figure with uniform horizontal scale & PIL Unicode legends
     dopts = Draw.MolDrawOptions()
     dopts.bondLineWidth = 2.2
-    dopts.padding = 0.06
-    dopts.fixedBondLength = 26.0
+    dopts.padding = 0.05
+    dopts.fixedBondLength = 25.0
 
     img_a = render_mol_grid_unicode(mols[:4], legends[:4], mols_per_row=2, tile_w=1040, mol_h=355, caption_h=72, dopts=dopts)
     dopts_b = Draw.MolDrawOptions()
     dopts_b.bondLineWidth = 2.0
-    dopts_b.padding = 0.05
-    dopts_b.fixedBondLength = 22.0
-    img_b = render_mol_grid_unicode(mols[4:], legends[4:], mols_per_row=2, tile_w=1040, mol_h=345, caption_h=72, dopts=dopts_b)
+    dopts_b.padding = 0.04
+    dopts_b.fixedBondLength = 21.0
+    img_b = render_mol_grid_unicode(mols[4:], legends[4:], mols_per_row=2, tile_w=1040, mol_h=355, caption_h=72, dopts=dopts_b)
 
     pad_top = 64
     pad_mid = 64
@@ -535,12 +641,12 @@ def main():
     draw = ImageDraw.Draw(canvas)
     f_hdr = load_unicode_font(28, bold=True)
 
-    draw.text((28, 18), "A. Clinical & Crystal Reference BCL2-Family BH3 Mimetics (Exact RCSB CCD Structures)", fill=(17, 24, 39), font=f_hdr)
+    draw.text((28, 18), "A. Clinical & Preclinical Crystal Reference BCL-2 BH3 Mimetics (Exact CCD & trans-(1r,4r) Stereo)", fill=(17, 24, 39), font=f_hdr)
     canvas.paste(img_a, ((W - img_a.width) // 2, pad_top))
 
     y_b = pad_top + img_a.height + 16
     draw.line([(24, y_b), (W - 24, y_b)], fill=(209, 213, 219), width=2)
-    draw.text((28, y_b + 12), "B. Six Platelet-Sparing BCL2-Selective PROTAC Blueprints (Offline CCD & CIP Verified)", fill=(17, 24, 39), font=f_hdr)
+    draw.text((28, y_b + 12), "B. Six PEG2-Spacer BCL-2-Selective PROTAC Blueprints (Offline CCD, Modern CIP & Round-Trip Verified)", fill=(17, 24, 39), font=f_hdr)
     canvas.paste(img_b, ((W - img_b.width) // 2, y_b + pad_mid - 10))
 
     fig_path = FIG_DIR / "Figure4_BCL2_PROTAC_2D_Structures.png"
