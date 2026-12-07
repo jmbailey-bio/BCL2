@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/jmbailey-bio/BCL2/blob/main/LICENSE)
 
 **Author:** Jacob M. Bailey ([ORCID: 0009-0000-6433-5772](https://orcid.org/0009-0000-6433-5772))  
-**Preprint Manuscript:** [`BCL2_Verified_AI_Target_Triage_Preprint.pdf`](https://github.com/jmbailey-bio/BCL2/blob/main/BCL2_Verified_AI_Target_Triage_Preprint.pdf) | [`BCL2_Verified_AI_Target_Triage_Preprint.md`](https://github.com/jmbailey-bio/BCL2/blob/main/BCL2_Verified_AI_Target_Triage_Preprint.md)
+**Preprint Manuscript:** [`BCL2_Translational_Pharmacology_Preprint.pdf`](https://github.com/jmbailey-bio/BCL2/blob/main/BCL2_Translational_Pharmacology_Preprint.pdf) | [`BCL2_Translational_Pharmacology_Preprint.md`](https://github.com/jmbailey-bio/BCL2/blob/main/BCL2_Translational_Pharmacology_Preprint.md)
 
 ---
 
@@ -28,8 +28,8 @@ This repository provides a 100% reproducible, primary-data-verified computationa
 
 | File | Description |
 |---|---|
-| [`BCL2_Verified_AI_Target_Triage_Preprint.pdf`](https://github.com/jmbailey-bio/BCL2/blob/main/BCL2_Verified_AI_Target_Triage_Preprint.pdf) | Typeset 16-page 300-DPI preprint PDF |
-| [`BCL2_Verified_AI_Target_Triage_Preprint.md`](https://github.com/jmbailey-bio/BCL2/blob/main/BCL2_Verified_AI_Target_Triage_Preprint.md) | Full Markdown manuscript with embedded figure links & Appendix A SMILES |
+| [`BCL2_Translational_Pharmacology_Preprint.pdf`](https://github.com/jmbailey-bio/BCL2/blob/main/BCL2_Translational_Pharmacology_Preprint.pdf) | Typeset 16-page 300-DPI preprint PDF |
+| [`BCL2_Translational_Pharmacology_Preprint.md`](https://github.com/jmbailey-bio/BCL2/blob/main/BCL2_Translational_Pharmacology_Preprint.md) | Full Markdown manuscript with embedded figure links & Appendix A SMILES |
 | [`cellgemma_bcl2_predictions.json`](https://github.com/jmbailey-bio/BCL2/blob/main/cellgemma_bcl2_predictions.json) | Tracked verbatim outputs of all 5 CellGemma perturbation runs |
 | [`depmap_bcl2_analysis.py`](https://github.com/jmbailey-bio/BCL2/blob/main/depmap_bcl2_analysis.py) → [`depmap_bcl2_codependencies.csv`](https://github.com/jmbailey-bio/BCL2/blob/main/depmap_bcl2_codependencies.csv) | Open Targets `26.09` Broad DepMap CRISPR lineage & co-dependency audit (`N = 1,208`) |
 | [`geo_bcl2_audit.py`](https://github.com/jmbailey-bio/BCL2/blob/main/geo_bcl2_audit.py) → [`geo_bcl2_audit_results.csv`](https://github.com/jmbailey-bio/BCL2/blob/main/geo_bcl2_audit_results.csv) | 11-contrast human GEO bulk RNA-seq audit (`8` cohorts, `N = 86`) loading `cellgemma_bcl2_predictions.json` |
