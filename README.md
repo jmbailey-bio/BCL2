@@ -1,5 +1,7 @@
 # BCL-2 Translational Pharmacology, Stratified Pharmacovigilance, and 3D Exit-Vector PROTAC Blueprint
 
+Not yet passed internal AI review.
+
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24918993.svg)](https://doi.org/10.5281/zenodo.24918993)
 [![Verified Reproducible](https://github.com/jmbailey-bio/BCL2/actions/workflows/verify.yml/badge.svg)](https://github.com/jmbailey-bio/BCL2/actions/workflows/verify.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/jmbailey-bio/BCL2/blob/main/LICENSE)
