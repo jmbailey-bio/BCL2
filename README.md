@@ -3,7 +3,7 @@
 Not yet passed internal AI review.
 
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24918993.svg)](https://doi.org/10.5281/zenodo.24918993)
-[![Verified Reproducible](https://github.com/jmbailey-bio/BCL2/actions/workflows/verify.yml/badge.svg)](https://github.com/jmbailey-bio/BCL2/actions/workflows/verify.yml)
+[![Source and artifact checks](https://github.com/jmbailey-bio/BCL2/actions/workflows/verify.yml/badge.svg)](https://github.com/jmbailey-bio/BCL2/actions/workflows/verify.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/jmbailey-bio/BCL2/blob/main/LICENSE)
 
 **Author:** Jacob M. Bailey ([ORCID: 0009-0000-6433-5772](https://orcid.org/0009-0000-6433-5772))  
@@ -12,9 +12,9 @@ Not yet passed internal AI review.
 
 ---
 
-## Executive Summary of Reproducible Findings
+## Executive Summary of Findings
 
-This repository provides a reproducible, primary-data-verified computational pharmacology study of **B-cell lymphoma 2 (`BCL2`, `ENSG00000171791`, `UniProt P10415`)** across five orthogonal analytical layers covering venetoclax, FDA-approved sonrotoclax (`BEQALZI`, May 13, 2026), and NMPA-approved lisaftoclax (July 2025):
+This repository provides a computational pharmacology study of **B-cell lymphoma 2 (`BCL2`, `ENSG00000171791`, `UniProt P10415`)** across five orthogonal analytical layers covering venetoclax, FDA-approved sonrotoclax (`BEQALZI`, May 13, 2026), and NMPA-approved lisaftoclax (July 2025):
 
 1. **Open Targets `26.09` (`DepMap 2026Q1`, `N = 1,208` models) + Cellosaurus Disambiguation:** `BCL2` essentiality (`geneEffect < −0.5`) is strongly enriched in hematologic malignancies (`B-ALL 64.3%`, `MM 29.4%`, strict `AML 25.8%` [`8/31`, excluding `EoL-1`], `Mature B-Cell 13.9%` vs. `1.1%` malignant pan-solid [`12/1,056`]; AML vs. solid Mann–Whitney `p = 3.41×10⁻⁹`, rank-biserial `−0.622`), with a major solid-tumor exception in **neuroblastoma (`7/41`, `17.1%`)**. Within strict `AML` (`N = 31`; `29` unique donors), only three co-dependencies survive BH-FDR `< 0.05`: positive `MCL1` (`r = +0.660`, `q = 0.00133`) vs. negative `BCL2L1` (`r = −0.564`, `q = 0.0119`; `8/8` unique erythroid–megakaryoblastic donors `BCL2L1`-essential, median `−2.262`, `0/8` `BCL2`-essential) and `TP53` (`r = −0.542`, `q = 0.0137`, a functional Chronos correlation where higher positive `TP53` Chronos tracks deeper `BCL2` essentiality, while `4/8` `BCL2`-dependent AML models carry Cellosaurus *TP53* variants).
 2. **Multi-Cohort Human GEO Bulk RNA-Seq Audit (`8` Series, `11` Contrasts, `N = 86` Profiles, Full-Ensembl CPM):** Empirical benchmarking of five archived CellGemma directional lists ([`cellgemma_bcl2_predictions.json`](https://github.com/jmbailey-bio/BCL2/blob/main/cellgemma_bcl2_predictions.json)) with full-transcriptome Ensembl library-size normalization (`40` global BH hits) shows `0/48` acute 24-hour AML concordance across 3 contrasts (`2` series), donor-averaged sensitivity tightening `GSE288296` (3-donor multi-day CAR-T manufacturing, days `2–13`) from `11/63` to `2/63` local BH hits (`PMAIP1`, `NDUFA4`, `donor_q = 0.0184`), and lineage-divergent acquired-resistance shifts (`MCL1`, `BCL2L1` [`SU-DHL-16 +3.34`, `KMS27 +0.40`], `BCL2A1`, `BAX`, and `PMAIP1`/`BBC3`/`BCL2L11`).
